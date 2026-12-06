@@ -1,0 +1,18 @@
+{
+  "name": "artboard",
+  "displayName": "ArtBoard",
+  "version": "1.0.0",
+  "description": "Infinite canvas side pane for visual art-direction review: push renders and screenshots, paste reference images, draw color/width-adjustable annotations, create numbered callout boxes, link references, and send compact AI-ready feedback packs.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "LiuYangArt",
+    "url": "https://github.com/LiuYangArt"
+  },
+  "homepage": "https://github.com/LiuYangArt/artboard",
+  "repository": "https://github.com/LiuYangArt/artboard",
+  "suggestedPrompts": [
+    "打开 ArtBoard 画板并把最新渲染图推上去",
+    "读取 ArtBoard 画板上最新的未处理批注并按编号修改",
+    "新建一个画板用来评审当前资产的造型与材质"
+  ]
+}
