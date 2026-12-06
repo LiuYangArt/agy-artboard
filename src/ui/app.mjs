@@ -24,7 +24,7 @@ const ui = {
   tool: 'select', // select | brush | callout | link
   brushColor: '#ff3b30',
   brushWidth: 4,
-  showResolved: false,
+  historyMode: 'auto', // auto (show sent, hide resolved) | show (show all history) | hide (hide sent & resolved)
   drawerOpen: false,
   sendScope: 'open', // open | selected
   selectedImageIds: new Set(),
@@ -103,6 +103,34 @@ function normalizeStatus(status) {
   return 'draft';
 }
 
+function shouldShowStatus(status) {
+  const st = normalizeStatus(status);
+  if (st === 'draft') return true;
+  if (st === 'sent') return ui.historyMode !== 'hide';
+  return ui.historyMode === 'show';
+}
+
+function getHistoryStats() {
+  if (!ui.board) return { total: 0, anyVisible: false };
+  let total = 0;
+  let anyVisible = false;
+  for (const c of ui.board.callouts) {
+    const st = normalizeStatus(c.status);
+    if (st === 'sent' || st === 'resolved') {
+      total += 1;
+      if (shouldShowStatus(st)) anyVisible = true;
+    }
+  }
+  for (const s of ui.board.strokes) {
+    const st = normalizeStatus(s.status);
+    if (st === 'sent' || st === 'resolved') {
+      total += 1;
+      if (shouldShowStatus(st)) anyVisible = true;
+    }
+  }
+  return { total, anyVisible };
+}
+
 function distPointToSeg(px, py, x1, y1, x2, y2) {
   const dx = x2 - x1;
   const dy = y2 - y1;
@@ -117,7 +145,7 @@ function findStrokeAtWorld(wx, wy) {
   const imgMap = new Map(ui.board.images.map((im) => [im.id, im]));
   for (let i = ui.board.strokes.length - 1; i >= 0; i -= 1) {
     const st = ui.board.strokes[i];
-    if (!ui.showResolved && normalizeStatus(st.status) === 'resolved') continue;
+    if (!shouldShowStatus(st.status)) continue;
     const pts = st.points || [];
     if (pts.length < 2) continue;
     const im = st.targetImageId ? imgMap.get(st.targetImageId) : null;
@@ -376,7 +404,7 @@ function findCalloutAtWorld(wx, wy) {
   if (!ui.board) return null;
   for (let i = ui.board.callouts.length - 1; i >= 0; i -= 1) {
     const co = ui.board.callouts[i];
-    if (!ui.showResolved && co.status === 'resolved') continue;
+    if (!shouldShowStatus(co.status)) continue;
     const r = getCalloutWorldRect(co);
     // Include badge area above box
     const topPad = 26 / Math.max(0.4, stage?.scaleX() || 1);
@@ -727,8 +755,9 @@ function renderLinks() {
     if (lnk.fromCalloutId) {
       const co = calMap.get(lnk.fromCalloutId);
       if (!co) continue;
-      if (!ui.showResolved && co.status === 'resolved') continue;
-      isResolved = co.status === 'resolved';
+      const coState = normalizeStatus(co.status);
+      if (!shouldShowStatus(coState)) continue;
+      isResolved = coState === 'resolved' || coState === 'sent';
       r1 = getCalloutWorldRect(co);
     } else if (lnk.fromImageId) {
       const srcImg = imgMap.get(lnk.fromImageId);
@@ -751,15 +780,16 @@ function renderLinks() {
     const startX = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? r1.x + r1.w : r1.x) : x1;
     const startY = Math.abs(dx) > Math.abs(dy) ? y1 : (dy > 0 ? r1.y + r1.h : r1.y);
 
+    const arrowColor = isResolved ? '#9ca3af' : lnk.color || '#38bdf8';
     const arrow = new Konva.Arrow({
       points: [startX, startY, targetX, targetY],
-      stroke: lnk.color || '#38bdf8',
-      fill: lnk.color || '#38bdf8',
+      stroke: arrowColor,
+      fill: arrowColor,
       strokeWidth: 2.5,
       dash: [8, 5],
       pointerLength: 9,
       pointerWidth: 8,
-      opacity: isResolved ? 0.35 : 0.92,
+      opacity: isResolved ? 0.45 : 0.92,
       hitStrokeWidth: 14,
     });
     arrow.on('dblclick', () => {
@@ -1072,7 +1102,7 @@ function renderCanvas() {
     for (const st of board.strokes) {
       if (st.targetImageId !== im.id) continue;
       const stState = normalizeStatus(st.status);
-      if (!ui.showResolved && stState === 'resolved') continue;
+      if (!shouldShowStatus(stState)) continue;
       const pts = [];
       for (let i = 0; i < st.points.length - 1; i += 2) {
         pts.push(st.points[i] * im.width, st.points[i + 1] * im.height);
@@ -1125,7 +1155,7 @@ function renderCanvas() {
     // Bound callouts
     for (const co of board.callouts) {
       if (co.targetImageId !== im.id) continue;
-      if (!ui.showResolved && normalizeStatus(co.status) === 'resolved') continue;
+      if (!shouldShowStatus(co.status)) continue;
       group.add(buildCalloutNode(co, im));
     }
 
@@ -1203,7 +1233,7 @@ function renderCanvas() {
   for (const st of board.strokes) {
     if (st.targetImageId) continue;
     const stState = normalizeStatus(st.status);
-    if (!ui.showResolved && stState === 'resolved') continue;
+    if (!shouldShowStatus(stState)) continue;
     const sw = st.width || 4;
     const isStrokeSel = ui.selectedStrokeId === st.id;
     if (isStrokeSel) {
@@ -1251,7 +1281,7 @@ function renderCanvas() {
   // Unbound & multi-image group callouts
   for (const co of board.callouts) {
     if (co.targetImageId) continue;
-    if (!ui.showResolved && normalizeStatus(co.status) === 'resolved') continue;
+    if (!shouldShowStatus(co.status)) continue;
     unboundGroup.add(buildCalloutNode(co, null));
   }
 
@@ -1514,9 +1544,14 @@ function renderDrawer() {
     }
   }
   if (resolvedBtnEl) {
-    resolvedBtnEl.textContent = ui.showResolved
-      ? `隐藏已解决 (${resolvedCal})`
-      : `显示已解决 (${resolvedCal})`;
+    const hist = getHistoryStats();
+    resolvedBtnEl.disabled = hist.total === 0;
+    resolvedBtnEl.textContent =
+      hist.total === 0
+        ? '历史批注 (0)'
+        : hist.anyVisible
+          ? `隐藏历史 (${hist.total})`
+          : `显示历史 (${hist.total})`;
   }
   updateSendButtons();
 
@@ -1536,7 +1571,7 @@ function renderDrawer() {
   const imgMap = new Map(ui.board.images.map((i) => [i.id, i]));
   for (const co of sorted) {
     const st = normalizeStatus(co.status);
-    if (!ui.showResolved && st === 'resolved') continue;
+    if (!shouldShowStatus(st)) continue;
     const row = document.createElement('div');
     row.className = `ab-co-row${st === 'resolved' || st === 'sent' ? ' resolved' : ''}`;
 
@@ -1628,7 +1663,7 @@ async function uploadImageFile(file, worldPos) {
     arguments: {
       boardId: ui.board.id,
       dataUrl,
-      filename: file.name || `ref_${Date.now()}.png`,
+      filename: file.name || '',
       kind: 'reference',
       x: worldPos?.x,
       y: worldPos?.y,
@@ -1665,6 +1700,7 @@ async function handleExportAndSend(action) {
     }
 
     if (pack.board) {
+      ui.historyMode = 'auto';
       applyBoardPayload({ board: pack.board }, { preserveViewport: true, force: true });
     }
 
@@ -1791,7 +1827,7 @@ function buildDom() {
         <span id="ab-drawer-meta" class="ab-drawer-meta">0 图</span>
         <div class="ab-spacer"></div>
         <button id="ab-scope-btn" class="ab-btn" disabled title="切换发送全部未处理或仅发送选中图">发全部未处理</button>
-        <button id="ab-resolved-btn" class="ab-btn" title="显示或隐藏已解决的批注">隐藏已解决</button>
+        <button id="ab-resolved-btn" class="ab-btn" title="统一显示或隐藏所有历史批注（已发 + 已解决）">历史批注 (0)</button>
       </div>
       <div id="ab-drawer-list" class="ab-drawer-list hidden"></div>
     </div>
@@ -2006,7 +2042,9 @@ function buildDom() {
   });
   resolvedBtnEl.addEventListener('click', (e) => {
     e.stopPropagation();
-    ui.showResolved = !ui.showResolved;
+    const hist = getHistoryStats();
+    if (hist.total === 0) return;
+    ui.historyMode = hist.anyVisible ? 'hide' : 'show';
     renderCanvas();
     renderDrawer();
   });
@@ -2094,7 +2132,7 @@ function initStage() {
         // Check if right-clicked a callout, stroke, image, or empty canvas
         for (let i = ui.board.callouts.length - 1; i >= 0; i -= 1) {
           const co = ui.board.callouts[i];
-          if (!ui.showResolved && normalizeStatus(co.status) === 'resolved') continue;
+          if (!shouldShowStatus(co.status)) continue;
           const r = getCalloutWorldRect(co);
           if (wp.x >= r.x && wp.x <= r.x + r.w && wp.y >= r.y && wp.y <= r.y + r.h) {
             hitTarget = { type: 'callout', callout: co };
