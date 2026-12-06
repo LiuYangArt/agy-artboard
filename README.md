@@ -41,18 +41,18 @@
 
 - **Windows（PowerShell）**：
   ```powershell
-  git clone https://github.com/LiuYangArt/artboard.git "$env:USERPROFILE\.gemini\config\plugins\artboard"
+  git clone https://github.com/LiuYangArt/agy-artboard.git "$env:USERPROFILE\.gemini\config\plugins\artboard"
   ```
 - **macOS / Linux**：
   ```bash
-  git clone https://github.com/LiuYangArt/artboard.git ~/.gemini/config/plugins/artboard
+  git clone https://github.com/LiuYangArt/agy-artboard.git ~/.gemini/config/plugins/artboard
   ```
 
 ### 方式二：使用 `agy` CLI 安装
 
 ```bash
-git clone https://github.com/LiuYangArt/artboard.git
-agy plugin install ./artboard
+git clone https://github.com/LiuYangArt/agy-artboard.git
+agy plugin install ./agy-artboard
 ```
 
 ### 启用与打开

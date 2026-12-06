@@ -8,8 +8,8 @@
     "name": "LiuYangArt",
     "url": "https://github.com/LiuYangArt"
   },
-  "homepage": "https://github.com/LiuYangArt/artboard",
-  "repository": "https://github.com/LiuYangArt/artboard",
+  "homepage": "https://github.com/LiuYangArt/agy-artboard",
+  "repository": "https://github.com/LiuYangArt/agy-artboard",
   "suggestedPrompts": [
     "打开 ArtBoard 画板并把最新渲染图推上去",
     "读取 ArtBoard 画板上最新的未处理批注并按编号修改",
