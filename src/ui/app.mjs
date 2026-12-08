@@ -228,6 +228,42 @@ function deleteLinkById(linkId) {
   showToast('已删除参考连线');
 }
 
+async function copySelectedImageToClipboard(imageId) {
+  if (!ui.board || !imageId) return;
+  const img = ui.board.images.find((i) => i.id === imageId);
+  if (!img) return;
+  try {
+    const res = await app.callServerTool({
+      name: 'app_copy_image_to_clipboard',
+      arguments: { boardId: ui.board.id, imageId },
+    });
+    const sc = res?.structuredContent;
+    if (sc?.ok) {
+      showToast(`已复制「${sc.label}」到剪贴板（原图 ${sc.origWidth}×${sc.origHeight}）`);
+      return;
+    }
+    throw new Error(res?.content?.[0]?.text || 'copy failed');
+  } catch (err) {
+    // Fallback: browser Clipboard API with cached preview PNG
+    try {
+      const htmlImg = imageCache.get(`${ui.board.id}:${imageId}`);
+      if (!htmlImg || !navigator.clipboard?.write || typeof window.ClipboardItem === 'undefined') {
+        throw err;
+      }
+      const c = document.createElement('canvas');
+      c.width = htmlImg.naturalWidth || htmlImg.width;
+      c.height = htmlImg.naturalHeight || htmlImg.height;
+      c.getContext('2d').drawImage(htmlImg, 0, 0);
+      const blob = await new Promise((resolve) => c.toBlob(resolve, 'image/png'));
+      if (!blob) throw err;
+      await navigator.clipboard.write([new window.ClipboardItem({ 'image/png': blob })]);
+      showToast(`已复制「${img.label}」到剪贴板`);
+    } catch {
+      showToast(`复制图片失败: ${err?.message || err}`, 3200);
+    }
+  }
+}
+
 async function deleteImageById(imageId) {
   if (!ui.board || !imageId || deletingImageIds.has(imageId)) return;
   deletingImageIds.add(imageId);
@@ -1482,6 +1518,7 @@ function openContextMenu(clientX, clientY, target) {
   if (target.type === 'image') {
     const im = target.image;
     addItem('居中放大查看', () => fitImageInView(im));
+    addItem('复制图片 (Ctrl+C)', () => copySelectedImageToClipboard(im.id));
     addItem(
       im.kind === 'reference' ? '标记为「AI产出」' : '标记为「参考图」',
       () => {
@@ -2665,6 +2702,13 @@ function initStage() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       performUndo();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+      const selText = window.getSelection?.()?.toString();
+      if (!selText && ui.selectedImageIds.size > 0) {
+        e.preventDefault();
+        const ids = Array.from(ui.selectedImageIds);
+        copySelectedImageToClipboard(ids[ids.length - 1]);
+      }
     } else if (e.key.toLowerCase() === 'v') {
       setTool('select');
     } else if (e.key.toLowerCase() === 'b') {

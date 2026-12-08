@@ -175,3 +175,92 @@ export function readFileAsDataUrl(filePath, mimeHint = '') {
         : 'image/png');
   return `data:${mime};base64,${buf.toString('base64')}`;
 }
+
+export async function copyImageToSystemClipboard({ dataDir, imagePath }) {
+  if (!imagePath || !fs.existsSync(imagePath)) {
+    throw new Error(`Image file not found: ${imagePath}`);
+  }
+
+  let targetPath = imagePath;
+  let tempPngPath = null;
+  const ext = path.extname(imagePath).toLowerCase();
+
+  try {
+    // Convert .webp (or non-PNG/JPEG formats) to a temp PNG so OS clipboard tools decode reliably
+    if (ext === '.webp' || !['.png', '.jpg', '.jpeg', '.bmp', '.gif'].includes(ext)) {
+      const tmpDir = path.join(dataDir, 'tmp');
+      fs.mkdirSync(tmpDir, { recursive: true });
+      tempPngPath = path.join(tmpDir, `clip_${crypto.randomBytes(6).toString('hex')}.png`);
+      await execFileAsync(
+        'python',
+        [
+          '-c',
+          'import sys; from PIL import Image, ImageOps; im = ImageOps.exif_transpose(Image.open(sys.argv[1])); im.save(sys.argv[2], "PNG")',
+          imagePath,
+          tempPngPath,
+        ],
+        { env: { ...process.env, PYTHONIOENCODING: 'utf-8' }, timeout: 15_000 },
+      );
+      targetPath = tempPngPath;
+    }
+
+    if (process.platform === 'win32') {
+      const psScript = [
+        'Add-Type -AssemblyName System.Windows.Forms',
+        'Add-Type -AssemblyName System.Drawing',
+        '$p = $env:ARTBOARD_CLIP_PATH',
+        '$bytes = [System.IO.File]::ReadAllBytes($p)',
+        '$srcMs = New-Object System.IO.MemoryStream(,$bytes)',
+        '$img = [System.Drawing.Image]::FromStream($srcMs)',
+        '$bmp = New-Object System.Drawing.Bitmap($img)',
+        '$pngMs = New-Object System.IO.MemoryStream',
+        '$bmp.Save($pngMs, [System.Drawing.Imaging.ImageFormat]::Png)',
+        '$pngMs.Position = 0',
+        '$data = New-Object System.Windows.Forms.DataObject',
+        '$data.SetImage($bmp)',
+        '$data.SetData("PNG", $false, $pngMs)',
+        '[System.Windows.Forms.Clipboard]::SetDataObject($data, $true)',
+        '$img.Dispose()',
+        '$srcMs.Dispose()',
+      ].join('; ');
+      await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-STA', '-Command', psScript],
+        {
+          env: { ...process.env, ARTBOARD_CLIP_PATH: targetPath },
+          timeout: 15_000,
+        },
+      );
+      return { ok: true, platform: 'win32' };
+    }
+
+    if (process.platform === 'darwin') {
+      const escaped = targetPath.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      const cls = ext === '.jpg' || ext === '.jpeg' ? 'JPEG picture' : '«class PNGf»';
+      await execFileAsync(
+        'osascript',
+        ['-e', `set the clipboard to (read (POSIX file "${escaped}") as ${cls})`],
+        { timeout: 15_000 },
+      );
+      return { ok: true, platform: 'darwin' };
+    }
+
+    // Linux fallback: wl-copy or xclip
+    try {
+      await execFileAsync('sh', ['-c', 'wl-copy --type image/png < "$1"', '_', targetPath], {
+        timeout: 15_000,
+      });
+    } catch {
+      await execFileAsync('xclip', ['-selection', 'clipboard', '-t', 'image/png', '-i', targetPath], {
+        timeout: 15_000,
+      });
+    }
+    return { ok: true, platform: process.platform };
+  } finally {
+    if (tempPngPath) {
+      try {
+        fs.unlinkSync(tempPngPath);
+      } catch {}
+    }
+  }
+}

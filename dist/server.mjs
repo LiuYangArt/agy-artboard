@@ -14536,6 +14536,88 @@ function readFileAsDataUrl(filePath, mimeHint = "") {
   const mime = mimeHint || (ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".webp" ? "image/webp" : "image/png");
   return `data:${mime};base64,${buf.toString("base64")}`;
 }
+async function copyImageToSystemClipboard({ dataDir, imagePath }) {
+  if (!imagePath || !fs.existsSync(imagePath)) {
+    throw new Error(`Image file not found: ${imagePath}`);
+  }
+  let targetPath = imagePath;
+  let tempPngPath = null;
+  const ext = path.extname(imagePath).toLowerCase();
+  try {
+    if (ext === ".webp" || ![".png", ".jpg", ".jpeg", ".bmp", ".gif"].includes(ext)) {
+      const tmpDir = path.join(dataDir, "tmp");
+      fs.mkdirSync(tmpDir, { recursive: true });
+      tempPngPath = path.join(tmpDir, `clip_${crypto.randomBytes(6).toString("hex")}.png`);
+      await execFileAsync(
+        "python",
+        [
+          "-c",
+          'import sys; from PIL import Image, ImageOps; im = ImageOps.exif_transpose(Image.open(sys.argv[1])); im.save(sys.argv[2], "PNG")',
+          imagePath,
+          tempPngPath
+        ],
+        { env: { ...process.env, PYTHONIOENCODING: "utf-8" }, timeout: 15e3 }
+      );
+      targetPath = tempPngPath;
+    }
+    if (process.platform === "win32") {
+      const psScript = [
+        "Add-Type -AssemblyName System.Windows.Forms",
+        "Add-Type -AssemblyName System.Drawing",
+        "$p = $env:ARTBOARD_CLIP_PATH",
+        "$bytes = [System.IO.File]::ReadAllBytes($p)",
+        "$srcMs = New-Object System.IO.MemoryStream(,$bytes)",
+        "$img = [System.Drawing.Image]::FromStream($srcMs)",
+        "$bmp = New-Object System.Drawing.Bitmap($img)",
+        "$pngMs = New-Object System.IO.MemoryStream",
+        "$bmp.Save($pngMs, [System.Drawing.Imaging.ImageFormat]::Png)",
+        "$pngMs.Position = 0",
+        "$data = New-Object System.Windows.Forms.DataObject",
+        "$data.SetImage($bmp)",
+        '$data.SetData("PNG", $false, $pngMs)',
+        "[System.Windows.Forms.Clipboard]::SetDataObject($data, $true)",
+        "$img.Dispose()",
+        "$srcMs.Dispose()"
+      ].join("; ");
+      await execFileAsync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-STA", "-Command", psScript],
+        {
+          env: { ...process.env, ARTBOARD_CLIP_PATH: targetPath },
+          timeout: 15e3
+        }
+      );
+      return { ok: true, platform: "win32" };
+    }
+    if (process.platform === "darwin") {
+      const escaped = targetPath.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const cls = ext === ".jpg" || ext === ".jpeg" ? "JPEG picture" : "\xABclass PNGf\xBB";
+      await execFileAsync(
+        "osascript",
+        ["-e", `set the clipboard to (read (POSIX file "${escaped}") as ${cls})`],
+        { timeout: 15e3 }
+      );
+      return { ok: true, platform: "darwin" };
+    }
+    try {
+      await execFileAsync("sh", ["-c", 'wl-copy --type image/png < "$1"', "_", targetPath], {
+        timeout: 15e3
+      });
+    } catch {
+      await execFileAsync("xclip", ["-selection", "clipboard", "-t", "image/png", "-i", targetPath], {
+        timeout: 15e3
+      });
+    }
+    return { ok: true, platform: process.platform };
+  } finally {
+    if (tempPngPath) {
+      try {
+        fs.unlinkSync(tempPngPath);
+      } catch {
+      }
+    }
+  }
+}
 
 // src/board-store.mjs
 function makeId(prefix) {
@@ -14964,6 +15046,17 @@ var BoardStore = class {
       origWidth: img.origWidth,
       origHeight: img.origHeight
     };
+  }
+  getImageOriginalPath(boardId, imageId) {
+    const board = this.getBoard(boardId);
+    const img = board.images.find((im) => im.id === imageId);
+    if (!img) throw new Error(`Image not found: ${imageId}`);
+    const bDir = this._boardDir(board.id);
+    const originalPath = path2.join(bDir, img.originalFile);
+    if (!fs2.existsSync(originalPath)) {
+      throw new Error(`Original image file missing: ${originalPath}`);
+    }
+    return { image: img, originalPath };
   }
   clearBoard(boardId, scope = "all") {
     const board = this.getBoard(boardId);
@@ -15655,6 +15748,20 @@ var TOOLS = [
     _meta: APP_ONLY_META
   },
   {
+    name: "app_copy_image_to_clipboard",
+    description: "Copy the full-resolution original image to the OS system clipboard.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        boardId: { type: "string" },
+        imageId: { type: "string" }
+      },
+      required: ["boardId", "imageId"],
+      additionalProperties: false
+    },
+    _meta: APP_ONLY_META
+  },
+  {
     name: "app_delete_image",
     description: "Delete an image and its bound annotations from a board.",
     inputSchema: {
@@ -15899,6 +16006,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "app_get_image_preview": {
         const res = store.getImagePreview(args.boardId, args.imageId);
         return makeToolResponse("ok", res);
+      }
+      case "app_copy_image_to_clipboard": {
+        const { image, originalPath } = store.getImageOriginalPath(args.boardId, args.imageId);
+        await copyImageToSystemClipboard({ dataDir: DATA_DIR, imagePath: originalPath });
+        return makeToolResponse("copied", {
+          ok: true,
+          imageId: image.id,
+          label: image.label,
+          origWidth: image.origWidth,
+          origHeight: image.origHeight
+        });
       }
       case "app_delete_image": {
         const board = store.deleteImage(args.boardId, args.imageId);

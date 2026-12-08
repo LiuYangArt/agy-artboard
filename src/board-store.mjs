@@ -492,6 +492,18 @@ export class BoardStore {
     };
   }
 
+  getImageOriginalPath(boardId, imageId) {
+    const board = this.getBoard(boardId);
+    const img = board.images.find((im) => im.id === imageId);
+    if (!img) throw new Error(`Image not found: ${imageId}`);
+    const bDir = this._boardDir(board.id);
+    const originalPath = path.join(bDir, img.originalFile);
+    if (!fs.existsSync(originalPath)) {
+      throw new Error(`Original image file missing: ${originalPath}`);
+    }
+    return { image: img, originalPath };
+  }
+
   clearBoard(boardId, scope = 'all') {
     const board = this.getBoard(boardId);
     const bDir = this._boardDir(board.id);

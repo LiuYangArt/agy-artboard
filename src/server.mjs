@@ -11,6 +11,7 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { BoardStore } from './board-store.mjs';
+import { copyImageToSystemClipboard } from './image-ops.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -306,6 +307,20 @@ const TOOLS = [
     _meta: APP_ONLY_META,
   },
   {
+    name: 'app_copy_image_to_clipboard',
+    description: 'Copy the full-resolution original image to the OS system clipboard.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        boardId: { type: 'string' },
+        imageId: { type: 'string' },
+      },
+      required: ['boardId', 'imageId'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
     name: 'app_delete_image',
     description: 'Delete an image and its bound annotations from a board.',
     inputSchema: {
@@ -576,6 +591,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case 'app_get_image_preview': {
         const res = store.getImagePreview(args.boardId, args.imageId);
         return makeToolResponse('ok', res);
+      }
+
+      case 'app_copy_image_to_clipboard': {
+        const { image, originalPath } = store.getImageOriginalPath(args.boardId, args.imageId);
+        await copyImageToSystemClipboard({ dataDir: DATA_DIR, imagePath: originalPath });
+        return makeToolResponse('copied', {
+          ok: true,
+          imageId: image.id,
+          label: image.label,
+          origWidth: image.origWidth,
+          origHeight: image.origHeight,
+        });
       }
 
       case 'app_delete_image': {

@@ -57,6 +57,7 @@ ref.save(r"${refImgPath}")`,
   assert.ok(toolMap.has('artboard_resolve_annotations'), 'artboard_resolve_annotations must exist');
   assert.deepEqual(toolMap.get('app_save_board')._meta?.ui?.visibility, ['app']);
   assert.deepEqual(toolMap.get('app_save_viewport')._meta?.ui?.visibility, ['app']);
+  assert.deepEqual(toolMap.get('app_copy_image_to_clipboard')._meta?.ui?.visibility, ['app']);
 
   // 4. Verify UI HTML resource
   const resRead = await client.readResource({ uri: 'ui://artboard/app.html' });
