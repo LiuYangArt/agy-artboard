@@ -270,6 +270,29 @@ export class BoardStore {
     return { boardId: board.id, viewport: board.viewport, version: board.version };
   }
 
+  _pruneOrphans(board) {
+    const imgIds = new Set((board.images || []).map((im) => im.id));
+    board.callouts = (board.callouts || [])
+      .filter((c) => !c.targetImageId || imgIds.has(c.targetImageId))
+      .map((c) => {
+        if (Array.isArray(c.groupImageIds)) {
+          const filtered = c.groupImageIds.filter((id) => imgIds.has(id));
+          return { ...c, groupImageIds: filtered.length >= 2 ? filtered : undefined };
+        }
+        return c;
+      });
+    board.strokes = (board.strokes || []).filter(
+      (s) => !s.targetImageId || imgIds.has(s.targetImageId),
+    );
+    const calloutIds = new Set(board.callouts.map((c) => c.id));
+    board.links = (board.links || []).filter((l) => {
+      if (!l || !imgIds.has(l.toImageId)) return false;
+      if (l.fromCalloutId) return calloutIds.has(l.fromCalloutId);
+      if (l.fromImageId) return imgIds.has(l.fromImageId) && l.fromImageId !== l.toImageId;
+      return false;
+    });
+  }
+
   saveBoardState(boardId, patch) {
     const board = this.getBoard(boardId);
     if (patch.viewport && typeof patch.viewport === 'object') {
@@ -280,21 +303,21 @@ export class BoardStore {
       };
     }
     if (Array.isArray(patch.images)) {
-      const existingMap = new Map(board.images.map((im) => [im.id, im]));
-      board.images = patch.images
-        .filter((im) => im && existingMap.has(im.id))
-        .map((im) => {
-          const orig = existingMap.get(im.id);
-          return {
-            ...orig,
-            kind: im.kind === 'reference' ? 'reference' : 'output',
-            label: typeof im.label === 'string' && im.label.trim() ? im.label.trim() : orig.label,
-            x: Number(im.x) || 0,
-            y: Number(im.y) || 0,
-            width: Math.max(40, Number(im.width) || orig.width),
-            height: Math.max(40, Number(im.height) || orig.height),
-          };
-        });
+      const patchMap = new Map(patch.images.filter((im) => im && im.id).map((im) => [im.id, im]));
+      // Preserve all existing disk images; only delete images via deleteImage() or clearBoard('all')
+      board.images = board.images.map((orig) => {
+        const im = patchMap.get(orig.id);
+        if (!im) return orig;
+        return {
+          ...orig,
+          kind: im.kind === 'reference' ? 'reference' : 'output',
+          label: typeof im.label === 'string' && im.label.trim() ? im.label.trim() : orig.label,
+          x: Number(im.x) || 0,
+          y: Number(im.y) || 0,
+          width: Math.max(40, Number(im.width) || orig.width),
+          height: Math.max(40, Number(im.height) || orig.height),
+        };
+      });
     }
     if (Array.isArray(patch.strokes)) {
       board.strokes = patch.strokes;
@@ -308,6 +331,7 @@ export class BoardStore {
     if (Number.isInteger(patch.nextAnnotationNum) && patch.nextAnnotationNum >= 1) {
       board.nextAnnotationNum = Math.max(1, Number(patch.nextAnnotationNum));
     }
+    this._pruneOrphans(board);
     board.version = (board.version || 1) + 1;
     board.updatedAt = Date.now();
     this._saveBoardInternal(board);
@@ -499,17 +523,7 @@ export class BoardStore {
     const img = board.images.find((im) => im.id === imageId);
     if (!img) return board;
     board.images = board.images.filter((im) => im.id !== imageId);
-    const removedCalloutIds = new Set(
-      board.callouts.filter((c) => c.targetImageId === imageId).map((c) => c.id),
-    );
-    board.callouts = board.callouts.filter((c) => c.targetImageId !== imageId);
-    board.strokes = board.strokes.filter((s) => s.targetImageId !== imageId);
-    board.links = board.links.filter(
-      (l) =>
-        l.toImageId !== imageId &&
-        l.fromImageId !== imageId &&
-        !removedCalloutIds.has(l.fromCalloutId),
-    );
+    this._pruneOrphans(board);
     board.version = (board.version || 1) + 1;
     board.updatedAt = Date.now();
     this._saveBoardInternal(board);

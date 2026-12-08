@@ -302,12 +302,54 @@ ref.save(r"${refImgPath}")`,
   assert.ok(sketchFb.structuredContent.manifest.sketchFile, 'sketchFile must be present');
   assert.ok(fs.existsSync(sketchFb.structuredContent.manifest.sketchFile.path), 'canvas_sketch.png must exist');
 
+  // 10b. Regression: deleting one of two linked images MUST keep the other image and remove only the link
+  const linkDelSetup = await client.callTool({
+    name: 'app_save_board',
+    arguments: {
+      boardId: board.id,
+      links: [
+        {
+          id: 'lnk_img_pair',
+          fromImageId: refImgId,
+          toImageId: refImgId2,
+          color: '#38bdf8',
+        },
+      ],
+    },
+  });
+  assert.ok(linkDelSetup.structuredContent.version > 0);
+  // Stale save omitting refImgId2 + including an orphan link must preserve refImgId2 and prune orphan link
+  await client.callTool({
+    name: 'app_save_board',
+    arguments: {
+      boardId: board.id,
+      images: [{ id: renderImgId, kind: 'output', label: 'SM_Hatch_Front.png', x: 40, y: 40, width: 560, height: 373 }],
+      links: [
+        { id: 'lnk_img_pair', fromImageId: refImgId, toImageId: refImgId2, color: '#38bdf8' },
+        { id: 'lnk_orphan', fromImageId: 'img_deleted_999', toImageId: refImgId2, color: '#38bdf8' },
+      ],
+    },
+  });
+  const afterStaleSave = await client.callTool({ name: 'app_get_board', arguments: { boardId: board.id } });
+  assert.equal(afterStaleSave.structuredContent.board.images.length, 3, 'saveBoardState must never drop disk images');
+  assert.equal(afterStaleSave.structuredContent.board.links.length, 1, 'orphan links must be pruned');
+
+  // Now delete ONLY refImgId -> refImgId2 MUST survive and lnk_img_pair must be removed
+  const afterDelOne = await client.callTool({
+    name: 'app_delete_image',
+    arguments: { boardId: board.id, imageId: refImgId },
+  });
+  const imgsAfterDel = afterDelOne.structuredContent.board.images.map((i) => i.id);
+  assert.ok(!imgsAfterDel.includes(refImgId), 'deleted image must be gone');
+  assert.ok(imgsAfterDel.includes(refImgId2), 'linked partner image must NOT be deleted');
+  assert.equal(afterDelOne.structuredContent.board.links.length, 0, 'link touching deleted image must be pruned');
+
   // 11. Test app_clear_board (annotations only -> preserves images; all -> clears images)
   const clrAnno = await client.callTool({
     name: 'app_clear_board',
     arguments: { boardId: board.id, scope: 'annotations' },
   });
-  assert.equal(clrAnno.structuredContent.board.images.length, 3);
+  assert.equal(clrAnno.structuredContent.board.images.length, 2);
   assert.equal(clrAnno.structuredContent.board.callouts.length, 0);
   assert.equal(clrAnno.structuredContent.board.strokes.length, 0);
   assert.equal(clrAnno.structuredContent.board.nextAnnotationNum, 1);

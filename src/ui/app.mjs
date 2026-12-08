@@ -30,6 +30,7 @@ const ui = {
   selectedImageIds: new Set(),
   selectedCalloutId: null,
   selectedStrokeId: null,
+  selectedLinkId: null,
   linkSource: null, // { type: 'callout' | 'image', id: string } | null
   editingCalloutId: null,
   hostCaps: { message: false, updateModelContext: false },
@@ -165,15 +166,87 @@ function findStrokeAtWorld(wx, wy) {
   return null;
 }
 
+const deletingImageIds = new Set();
+
+function getLinkEndpoints(lnk, imgMap, calMap) {
+  const ref = imgMap.get(lnk.toImageId);
+  if (!ref) return null;
+  let r1 = null;
+  let isMuted = false;
+  if (lnk.fromCalloutId) {
+    const co = calMap.get(lnk.fromCalloutId);
+    if (!co) return null;
+    const coState = normalizeStatus(co.status);
+    if (!shouldShowStatus(coState)) return null;
+    isMuted = coState === 'resolved' || coState === 'sent';
+    r1 = getCalloutWorldRect(co);
+  } else if (lnk.fromImageId) {
+    const srcImg = imgMap.get(lnk.fromImageId);
+    if (!srcImg) return null;
+    r1 = { x: srcImg.x, y: srcImg.y, w: srcImg.width, h: srcImg.height };
+  } else {
+    return null;
+  }
+
+  const x1 = r1.x + r1.w / 2;
+  const y1 = r1.y + r1.h / 2;
+  const x2 = ref.x + ref.width / 2;
+  const y2 = ref.y + ref.height / 2;
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const targetX = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? ref.x : ref.x + ref.width) : x2;
+  const targetY = Math.abs(dx) > Math.abs(dy) ? y2 : (dy > 0 ? ref.y : ref.y + ref.height);
+  const startX = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? r1.x + r1.w : r1.x) : x1;
+  const startY = Math.abs(dx) > Math.abs(dy) ? y1 : (dy > 0 ? r1.y + r1.h : r1.y);
+  return { startX, startY, targetX, targetY, isMuted };
+}
+
+function findLinkAtWorld(wx, wy) {
+  if (!ui.board || !ui.board.links?.length) return null;
+  const tol = 14 / Math.max(0.3, stage?.scaleX() || 1);
+  const imgMap = new Map(ui.board.images.map((i) => [i.id, i]));
+  const calMap = new Map(ui.board.callouts.map((c) => [c.id, c]));
+  for (let i = ui.board.links.length - 1; i >= 0; i -= 1) {
+    const lnk = ui.board.links[i];
+    const ep = getLinkEndpoints(lnk, imgMap, calMap);
+    if (!ep) continue;
+    if (distPointToSeg(wx, wy, ep.startX, ep.startY, ep.targetX, ep.targetY) <= tol) {
+      return lnk;
+    }
+  }
+  return null;
+}
+
+function deleteLinkById(linkId) {
+  if (!ui.board || !linkId) return;
+  pushUndoSnapshot();
+  ui.board.links = ui.board.links.filter((l) => l.id !== linkId);
+  if (ui.selectedLinkId === linkId) ui.selectedLinkId = null;
+  renderCanvas();
+  renderDrawer();
+  scheduleSave();
+  showToast('已删除参考连线');
+}
+
 async function deleteImageById(imageId) {
-  if (!ui.board || !imageId) return;
-  const res = await app.callServerTool({
-    name: 'app_delete_image',
-    arguments: { boardId: ui.board.id, imageId },
-  });
-  if (res?.structuredContent?.board) {
-    ui.selectedImageIds.delete(imageId);
-    applyBoardPayload({ board: res.structuredContent.board }, { preserveViewport: true, force: true });
+  if (!ui.board || !imageId || deletingImageIds.has(imageId)) return;
+  deletingImageIds.add(imageId);
+  try {
+    // Flush any pending edit before deleting so debounced save never races with delete
+    await flushSave();
+    clearTimeout(saveTimer);
+    ui.dirty = false;
+    const res = await app.callServerTool({
+      name: 'app_delete_image',
+      arguments: { boardId: ui.board.id, imageId },
+    });
+    if (res?.structuredContent?.board) {
+      ui.selectedImageIds.delete(imageId);
+      ui.undoStack = [];
+      applyBoardPayload({ board: res.structuredContent.board }, { preserveViewport: true, force: true });
+    }
+  } finally {
+    deletingImageIds.delete(imageId);
   }
 }
 
@@ -589,6 +662,9 @@ function applyBoardPayload(sc, { preserveViewport = false, force = false } = {})
   if (ui.selectedStrokeId && !ui.board.strokes.some((s) => s.id === ui.selectedStrokeId)) {
     ui.selectedStrokeId = null;
   }
+  if (ui.selectedLinkId && !ui.board.links.some((l) => l.id === ui.selectedLinkId)) {
+    ui.selectedLinkId = null;
+  }
 
   if (!preserveViewport || prevBoardId !== ui.board.id) {
     const vp = ui.board.viewport || { x: 40, y: 40, scale: 1 };
@@ -746,60 +822,58 @@ function renderLinks() {
   linksGroup.destroyChildren();
   const imgMap = new Map(ui.board.images.map((i) => [i.id, i]));
   const calMap = new Map(ui.board.callouts.map((c) => [c.id, c]));
+  const canInteract = ui.tool === 'select' || ui.tool === 'link';
 
   for (const lnk of ui.board.links) {
-    const ref = imgMap.get(lnk.toImageId);
-    if (!ref) continue;
-    let r1 = null;
-    let isResolved = false;
-    if (lnk.fromCalloutId) {
-      const co = calMap.get(lnk.fromCalloutId);
-      if (!co) continue;
-      const coState = normalizeStatus(co.status);
-      if (!shouldShowStatus(coState)) continue;
-      isResolved = coState === 'resolved' || coState === 'sent';
-      r1 = getCalloutWorldRect(co);
-    } else if (lnk.fromImageId) {
-      const srcImg = imgMap.get(lnk.fromImageId);
-      if (!srcImg) continue;
-      r1 = { x: srcImg.x, y: srcImg.y, w: srcImg.width, h: srcImg.height };
-    } else {
-      continue;
+    const ep = getLinkEndpoints(lnk, imgMap, calMap);
+    if (!ep) continue;
+    const isSel = ui.selectedLinkId === lnk.id;
+    const arrowColor = isSel ? '#38bdf8' : ep.isMuted ? '#9ca3af' : lnk.color || '#38bdf8';
+
+    if (isSel) {
+      linksGroup.add(
+        new Konva.Line({
+          points: [ep.startX, ep.startY, ep.targetX, ep.targetY],
+          stroke: '#38bdf8',
+          strokeWidth: 9,
+          lineCap: 'round',
+          opacity: 0.45,
+          listening: false,
+        }),
+      );
     }
 
-    const x1 = r1.x + r1.w / 2;
-    const y1 = r1.y + r1.h / 2;
-    const x2 = ref.x + ref.width / 2;
-    const y2 = ref.y + ref.height / 2;
-
-    // Pick edge anchor on ref image
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const targetX = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? ref.x : ref.x + ref.width) : x2;
-    const targetY = Math.abs(dx) > Math.abs(dy) ? y2 : (dy > 0 ? ref.y : ref.y + ref.height);
-    const startX = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? r1.x + r1.w : r1.x) : x1;
-    const startY = Math.abs(dx) > Math.abs(dy) ? y1 : (dy > 0 ? r1.y + r1.h : r1.y);
-
-    const arrowColor = isResolved ? '#9ca3af' : lnk.color || '#38bdf8';
     const arrow = new Konva.Arrow({
-      points: [startX, startY, targetX, targetY],
+      points: [ep.startX, ep.startY, ep.targetX, ep.targetY],
       stroke: arrowColor,
       fill: arrowColor,
-      strokeWidth: 2.5,
+      strokeWidth: isSel ? 3.5 : 2.5,
       dash: [8, 5],
       pointerLength: 9,
       pointerWidth: 8,
-      opacity: isResolved ? 0.45 : 0.92,
-      hitStrokeWidth: 14,
+      opacity: isSel ? 1 : ep.isMuted ? 0.45 : 0.92,
+      hitStrokeWidth: 18,
+      listening: canInteract,
     });
-    arrow.on('dblclick', () => {
-      pushUndoSnapshot();
-      ui.board.links = ui.board.links.filter((l) => l.id !== lnk.id);
-      renderLinks();
-      renderDrawer();
-      scheduleSave();
-      showToast('已删除参考连线');
-    });
+    if (canInteract) {
+      arrow.on('click tap', (e) => {
+        if (e.evt.button !== 0) return;
+        e.cancelBubble = true;
+        closeContextMenu();
+        savePopoverText();
+        ui.selectedLinkId = lnk.id;
+        ui.selectedImageIds.clear();
+        ui.selectedCalloutId = null;
+        ui.selectedStrokeId = null;
+        renderCanvas();
+        renderDrawer();
+        showToast('已选中连线（按 Delete、双击或右键可删除）', 2000);
+      });
+      arrow.on('dblclick dbltap', (e) => {
+        e.cancelBubble = true;
+        deleteLinkById(lnk.id);
+      });
+    }
     linksGroup.add(arrow);
   }
 }
@@ -1052,8 +1126,10 @@ function renderCanvas() {
       e.cancelBubble = true;
     });
     delBtnBg.on('click tap', async (e) => {
+      if (e.evt.button !== 0) return;
       e.cancelBubble = true;
       closeContextMenu();
+      ui.selectedImageIds.clear();
       await deleteImageById(im.id);
       showToast(`已删除「${im.label}」`);
     });
@@ -1143,6 +1219,7 @@ function renderCanvas() {
           savePopoverText();
           ui.selectedStrokeId = st.id;
           ui.selectedCalloutId = null;
+          ui.selectedLinkId = null;
           ui.selectedImageIds.clear();
           renderCanvas();
           renderDrawer();
@@ -1169,6 +1246,7 @@ function renderCanvas() {
       if (ui.tool === 'select') {
         ui.selectedCalloutId = null;
         ui.selectedStrokeId = null;
+        ui.selectedLinkId = null;
         if (e.evt.shiftKey) {
           if (ui.selectedImageIds.has(im.id)) ui.selectedImageIds.delete(im.id);
           else ui.selectedImageIds.add(im.id);
@@ -1421,6 +1499,9 @@ function openContextMenu(clientX, clientY, target) {
       },
       true,
     );
+  } else if (target.type === 'link') {
+    const lnk = target.link;
+    addItem('删除此连线', () => deleteLinkById(lnk.id), true);
   } else if (target.type === 'stroke') {
     const st = target.stroke;
     const state = normalizeStatus(st.status);
@@ -2140,6 +2221,10 @@ function initStage() {
           }
         }
         if (!hitTarget) {
+          const lnk = findLinkAtWorld(wp.x, wp.y);
+          if (lnk) hitTarget = { type: 'link', link: lnk };
+        }
+        if (!hitTarget) {
           const st = findStrokeAtWorld(wp.x, wp.y);
           if (st) hitTarget = { type: 'stroke', stroke: st };
         }
@@ -2506,6 +2591,7 @@ function initStage() {
       ui.selectedImageIds.clear();
       ui.selectedCalloutId = null;
       ui.selectedStrokeId = null;
+      ui.selectedLinkId = null;
       renderCanvas();
       renderDrawer();
     }
@@ -2597,9 +2683,20 @@ function initStage() {
       renderCanvas();
     } else if (e.key === 'Delete' || e.key === 'Backspace') {
       if (!ui.board) return;
-      if (ui.selectedImageIds.size > 0) {
+      if (ui.selectedLinkId) {
+        deleteLinkById(ui.selectedLinkId);
+      } else if (ui.selectedImageIds.size > 0) {
         const ids = Array.from(ui.selectedImageIds);
         (async () => {
+          if (ids.length > 1) {
+            const ok = await openConfirmModal({
+              title: '删除多张图片',
+              description: `当前同时选中了 ${ids.length} 张图片，确认全部删除？`,
+              confirmLabel: '确认删除',
+              danger: true,
+            });
+            if (!ok) return;
+          }
           for (const id of ids) {
             await deleteImageById(id);
           }
