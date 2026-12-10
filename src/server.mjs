@@ -631,6 +631,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           markdown: pack.markdown,
           openCount: pack.openCount,
           strokeCount: pack.strokeCount,
+          selectedImageCount: pack.selectedImageCount,
           markedSentCount: pack.markedSentCount,
           filesCount: pack.filesCount,
           ignoredImageCount: pack.ignoredImageCount,

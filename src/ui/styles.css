@@ -125,6 +125,12 @@ body {
   min-width: 26px;
 }
 
+.ab-btn-icon-danger:hover:not(:disabled) {
+  border-color: var(--ab-danger);
+  color: var(--ab-danger);
+  background: color-mix(in srgb, var(--ab-danger) 12%, var(--ab-surface));
+}
+
 .ab-btn-primary {
   background: #0284c7;
   border-color: #0284c7;

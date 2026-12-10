@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   bakeFeedbackPack,
-  prepareLocalImage,
+  prepareLocalImagesBatch,
   prepareUploadedImage,
   readFileAsDataUrl,
 } from './image-ops.mjs';
@@ -232,7 +232,7 @@ export class BoardStore {
     }
     writeJsonAtomic(this.indexPath, idx);
     try {
-      fs.rmSync(this._boardDir(boardId), { recursive: true, force: true });
+      fs.rmSync(this._boardDir(boardId), { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     } catch {}
     return this.listBoards();
   }
@@ -365,7 +365,7 @@ export class BoardStore {
   async pushLocalImages(boardId, items) {
     const board = this.getBoard(boardId);
     const bDir = this._boardDir(board.id);
-    const added = [];
+    const preparedJobs = [];
 
     for (const item of items) {
       const srcPath = String(item.path || '').trim();
@@ -373,13 +373,25 @@ export class BoardStore {
         throw new Error(`Image file not found: ${srcPath}`);
       }
       const imgId = makeId('img');
-      const prep = await prepareLocalImage({
-        dataDir: this.dataDir,
+      preparedJobs.push({
+        item,
+        srcPath,
+        imgId,
         inputPath: srcPath,
         originalOutBase: path.join(bDir, 'originals', imgId),
         previewOutBase: path.join(bDir, 'previews', imgId),
       });
+    }
 
+    const preps = await prepareLocalImagesBatch({
+      dataDir: this.dataDir,
+      items: preparedJobs,
+    });
+
+    const added = [];
+    for (let i = 0; i < preparedJobs.length; i += 1) {
+      const { item, srcPath, imgId } = preparedJobs[i];
+      const prep = preps[i];
       const placement = this._computeNextPlacement(board, prep.origWidth, prep.origHeight);
       const entry = {
         id: imgId,
@@ -739,11 +751,14 @@ export class BoardStore {
       if (!fs.existsSync(origAbs)) continue;
       const imgCallouts = activeCallouts.filter((c) => c.targetImageId === img.id);
       const imgStrokes = activeStrokes.filter((s) => s.targetImageId === img.id);
-      if (imgCallouts.length === 0 && imgStrokes.length === 0 && mode !== 'selected') continue;
+      // Only bake images that actually have bound callouts or strokes.
+      // Clean selected images without annotations are passed by original path reference only (zero re-encoding).
+      if (imgCallouts.length === 0 && imgStrokes.length === 0) continue;
       bakeItems.push({
         imageId: img.id,
         label: img.label,
         originalPath: origAbs,
+        previewPath: img.previewFile ? path.join(bDir, img.previewFile) : '',
         origWidth: img.origWidth,
         origHeight: img.origHeight,
         strokes: imgStrokes,
@@ -766,6 +781,7 @@ export class BoardStore {
           imageId: im.id,
           label: im.label,
           originalPath: path.join(bDir, im.originalFile),
+          previewPath: im.previewFile ? path.join(bDir, im.previewFile) : '',
           x: im.x,
           y: im.y,
           width: im.width,
@@ -783,6 +799,7 @@ export class BoardStore {
               imageId: im.id,
               label: im.label,
               originalPath: path.join(bDir, im.originalFile),
+              previewPath: im.previewFile ? path.join(bDir, im.previewFile) : '',
               x: im.x,
               y: im.y,
               width: im.width,
@@ -804,9 +821,14 @@ export class BoardStore {
     const groupByCalloutId = new Map((baked.groupFiles || []).map((g) => [g.calloutId, g]));
     const overviewByImgId = new Map((baked.overviewFiles || []).map((o) => [o.imageId, o]));
 
+    const hasAnnotations = activeCallouts.length > 0 || activeStrokes.length > 0;
     const lines = [];
     lines.push(`[ArtBoard 反馈包 | 画板: ${board.name} (ArtBoard:${board.id}) | Pack: ${packId}]`);
-    lines.push('请先用 `read_file` 查看以下图片，再按编号修改；改完后调用 `artboard_resolve_annotations` 标记已解决。');
+    lines.push(
+      hasAnnotations
+        ? '请先用 `read_file` 查看以下图片，再按编号修改；改完后调用 `artboard_resolve_annotations` 标记已解决。'
+        : '请先用 `read_file` 查看以下选中图片。',
+    );
     lines.push('');
 
     if (activeCallouts.length > 0) {
@@ -976,6 +998,7 @@ export class BoardStore {
       board,
       openCount: activeCallouts.length,
       strokeCount: activeStrokes.length,
+      selectedImageCount: sortedInvolved.length,
       markedSentCount,
       filesCount:
         (baked.overviewFiles?.length || 0) +

@@ -64,6 +64,7 @@ ref.save(r"${refImgPath}")`,
   assert.equal(resRead.contents[0].mimeType, 'text/html;profile=mcp-app');
   assert.ok(resRead.contents[0].text.includes('<meta name="color-scheme"'), 'color-scheme meta required');
   assert.ok(resRead.contents[0].text.includes('ab-stage-host'), 'dedicated Konva host required');
+  assert.ok(resRead.contents[0].text.includes('ab-delete-board'), 'delete board button required');
   assert.ok(!resRead.contents[0].text.includes('window.confirm('), 'must not use blocked window.confirm');
   assert.ok(!resRead.contents[0].text.includes('window.prompt('), 'must not use blocked window.prompt');
   assert.ok(resRead.contents[0].text.length < 10 * 1024 * 1024, 'HTML must be < 10 MiB');
@@ -355,11 +356,43 @@ ref.save(r"${refImgPath}")`,
   assert.equal(clrAnno.structuredContent.board.strokes.length, 0);
   assert.equal(clrAnno.structuredContent.board.nextAnnotationNum, 1);
 
+  // 11b. Fast-path: exporting selected images with zero annotations must NOT bake duplicate files
+  const selIds = clrAnno.structuredContent.board.images.map((i) => i.id);
+  const tFastStart = Date.now();
+  const selRefExp = await client.callTool({
+    name: 'app_export_feedback',
+    arguments: { boardId: board.id, mode: 'selected', selectedImageIds: selIds },
+  });
+  const fastElapsedMs = Date.now() - tFastStart;
+  assert.equal(selRefExp.structuredContent.openCount, 0);
+  assert.equal(selRefExp.structuredContent.filesCount, 0, 'clean selected images must skip baking');
+  assert.equal(selRefExp.structuredContent.selectedImageCount, 2);
+  assert.ok(!selRefExp.structuredContent.markdown.includes('带批注图'), 'must not list baked overview for clean images');
+  assert.ok(selRefExp.structuredContent.markdown.includes('干净原图'), 'must include clean original path refs');
+  assert.ok(fastElapsedMs < 2000, `clean selected export should be near-instant, got ${fastElapsedMs}ms`);
+
   const clrAll = await client.callTool({
     name: 'app_clear_board',
     arguments: { boardId: board.id, scope: 'all' },
   });
   assert.equal(clrAll.structuredContent.board.images.length, 0);
+
+  // 12. Test app_delete_board (deletes custom board, switches back to default, blocks deleting last board)
+  const deletedBoardDir = path.join(dataDir, 'boards', board.id);
+  const delBoardRes = await client.callTool({
+    name: 'app_delete_board',
+    arguments: { boardId: board.id },
+  });
+  assert.ok(!delBoardRes.isError, 'deleting non-last board must succeed');
+  assert.equal(delBoardRes.structuredContent.boards.length, 1);
+  assert.equal(delBoardRes.structuredContent.board.id, 'default');
+  assert.ok(!fs.existsSync(deletedBoardDir), 'deleted board directory must be removed from disk');
+
+  const delLastRes = await client.callTool({
+    name: 'app_delete_board',
+    arguments: { boardId: 'default' },
+  });
+  assert.equal(delLastRes.isError, true, 'deleting the last remaining board must fail safely');
 
   await client.close();
   console.log('ALL SMOKE TESTS PASSED');

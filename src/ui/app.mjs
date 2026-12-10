@@ -64,6 +64,7 @@ let stageWrapEl = null;
 let stageHostEl = null;
 let emptyHintEl = null;
 let boardSelectEl = null;
+let deleteBoardBtnEl = null;
 let subbarEl = null;
 let drawerEl = null;
 let drawerListEl = null;
@@ -97,6 +98,15 @@ let saveTimer = null;
 let viewportSaveTimer = null;
 let pollTimer = null;
 let toastTimer = null;
+let renderCanvasRaf = 0;
+
+function scheduleRenderCanvas() {
+  if (renderCanvasRaf) return;
+  renderCanvasRaf = window.requestAnimationFrame(() => {
+    renderCanvasRaf = 0;
+    renderCanvas();
+  });
+}
 
 function normalizeStatus(status) {
   if (status === 'resolved') return 'resolved';
@@ -644,7 +654,7 @@ function pumpPreviewQueue() {
         if (dataUrl) {
           await loadHtmlImage(task.key, dataUrl);
           if (ui.board && ui.board.id === task.boardId) {
-            renderCanvas();
+            scheduleRenderCanvas();
           }
         }
       } catch (err) {
@@ -1638,6 +1648,22 @@ function renderBoardSelector() {
     if (ui.board && b.id === ui.board.id) opt.selected = true;
     boardSelectEl.appendChild(opt);
   }
+  if (deleteBoardBtnEl) {
+    const canDelete = ui.boards.length > 1;
+    deleteBoardBtnEl.disabled = !canDelete;
+    deleteBoardBtnEl.title = canDelete ? '删除当前画板' : '至少需要保留一个画板';
+  }
+}
+
+function getEffectiveSendMode() {
+  const selCount = ui.selectedImageIds.size;
+  if (selCount === 0) return 'open';
+  if (ui.sendScope === 'selected') return 'selected';
+  const draftCount = ui.board
+    ? ui.board.callouts.filter((c) => normalizeStatus(c.status) === 'draft').length +
+      ui.board.strokes.filter((s) => normalizeStatus(s.status) === 'draft').length
+    : 0;
+  return draftCount === 0 ? 'selected' : 'open';
 }
 
 function renderDrawer() {
@@ -1651,14 +1677,21 @@ function renderDrawer() {
   drawerMetaEl.textContent = `${ui.board.images.length} 图 · ${draftStr} 新笔划`;
 
   const selCount = ui.selectedImageIds.size;
+  const totalDrafts = draftCal + draftStr;
+  const effMode = getEffectiveSendMode();
   if (scopeBtnEl) {
     if (selCount > 0) {
-      scopeBtnEl.disabled = false;
-      scopeBtnEl.textContent = ui.sendScope === 'selected' ? `仅发选中 (${selCount})` : '发本轮新增';
+      scopeBtnEl.disabled = totalDrafts === 0;
+      scopeBtnEl.textContent = effMode === 'selected' ? `仅发选中 (${selCount})` : '发本轮新增';
+      scopeBtnEl.title =
+        totalDrafts === 0
+          ? '当前无待发批注，将直接发送选中图片引用'
+          : '切换发送本轮新增批注或仅发送选中图';
     } else {
       ui.sendScope = 'open';
       scopeBtnEl.disabled = true;
       scopeBtnEl.textContent = '发本轮新增';
+      scopeBtnEl.title = '切换发送本轮新增批注或仅发送选中图';
     }
   }
   if (resolvedBtnEl) {
@@ -1803,7 +1836,7 @@ async function handleExportAndSend(action) {
   updateSendButtons();
   try {
     await flushSave();
-    const mode = ui.sendScope === 'selected' && ui.selectedImageIds.size > 0 ? 'selected' : 'open';
+    const mode = getEffectiveSendMode();
     const res = await app.callServerTool({
       name: 'app_export_feedback',
       arguments: {
@@ -1818,21 +1851,45 @@ async function handleExportAndSend(action) {
     }
 
     if (pack.board) {
-      ui.historyMode = 'auto';
-      applyBoardPayload({ board: pack.board }, { preserveViewport: true, force: true });
+      if (pack.markedSentCount > 0) {
+        ui.historyMode = 'auto';
+        applyBoardPayload({ board: pack.board }, { preserveViewport: true, force: true });
+      } else {
+        ui.board.lastPackId = pack.board.lastPackId;
+      }
     }
+
+    const isRefOnly = pack.openCount === 0 && (pack.strokeCount || 0) === 0;
+    const imgCount = pack.selectedImageCount || ui.selectedImageIds.size;
+    const pillLabel = isRefOnly
+      ? `ArtBoard · ${pack.boardName} (${imgCount} 图)`
+      : `ArtBoard · ${pack.boardName} (${pack.openCount} 批注)`;
 
     if (action === 'attach') {
       await app.updateModelContext({
-        content: [{ type: 'text', text: pack.markdown }],
+        content: [
+          {
+            type: 'text',
+            text: pack.markdown,
+            _meta: { 'com.google.antigravity/ui': { label: pillLabel } },
+          },
+        ],
       });
-      showToast(`已附到下一条消息（${pack.openCount} 批注，本轮已标灰防重发）`);
+      showToast(
+        isRefOnly
+          ? `已将 ${imgCount} 张图片引用附到下一条消息`
+          : `已附到下一条消息（${pack.openCount} 批注，本轮已标灰防重发）`,
+      );
     } else if (action === 'send') {
       await app.sendMessage({
         role: 'user',
         content: [{ type: 'text', text: pack.markdown }],
       });
-      showToast(`已发送给 AI（${pack.openCount} 批注，AI 解决后将自动隐藏）`);
+      showToast(
+        isRefOnly
+          ? `已发送 ${imgCount} 张图片引用给 AI`
+          : `已发送给 AI（${pack.openCount} 批注，AI 解决后将自动隐藏）`,
+      );
     } else {
       const promptText = `请调用 artboard_get_feedback 读取画板「${pack.boardName}」(ArtBoard:${pack.boardId}) 的最新反馈包 ${pack.packId} 并按编号修改。`;
       const copied = await copyTextSafe(promptText);
@@ -1862,7 +1919,7 @@ function updateSendButtons() {
       ui.board.strokes.filter((s) => normalizeStatus(s.status) === 'draft').length
     : 0;
   const selCount = ui.selectedImageIds.size;
-  const isSelMode = ui.sendScope === 'selected' && selCount > 0;
+  const isSelMode = getEffectiveSendMode() === 'selected';
   const badge = isSelMode ? `选${selCount}图` : String(draftCount);
   const nothingToSend = !isSelMode && draftCount === 0;
 
@@ -1883,6 +1940,15 @@ function buildDom() {
         <select id="ab-board-select" class="ab-select" title="切换画板"></select>
         <button id="ab-new-board" class="ab-btn ab-btn-icon" title="新建画板">+</button>
         <button id="ab-rename-board" class="ab-btn ab-btn-icon" title="重命名当前画板">✎</button>
+        <button id="ab-delete-board" class="ab-btn ab-btn-icon ab-btn-icon-danger" title="删除当前画板" aria-label="删除当前画板">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 6h18"/>
+            <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/>
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+            <path d="M10 11v6"/>
+            <path d="M14 11v6"/>
+          </svg>
+        </button>
         <button id="ab-copy-id" class="ab-btn" title="复制画板共享 ID，可在其他对话直接引用">ID</button>
       </div>
       <div class="ab-sep"></div>
@@ -1967,6 +2033,7 @@ function buildDom() {
   stageHostEl = document.getElementById('ab-stage-host');
   emptyHintEl = document.getElementById('ab-empty-hint');
   boardSelectEl = document.getElementById('ab-board-select');
+  deleteBoardBtnEl = document.getElementById('ab-delete-board');
   subbarEl = document.getElementById('ab-subbar');
   drawerEl = document.getElementById('ab-drawer');
   drawerListEl = document.getElementById('ab-drawer-list');
@@ -2120,6 +2187,65 @@ function buildDom() {
     if (res?.structuredContent?.board) {
       applyBoardPayload(res.structuredContent, { preserveViewport: true, force: true });
       showToast(`已重命名为「${res.structuredContent.board.name}」`);
+    }
+  });
+
+  deleteBoardBtnEl.addEventListener('click', async () => {
+    if (!ui.board) return;
+    if (ui.boards.length <= 1) {
+      showToast('至少需要保留一个画板');
+      return;
+    }
+    const targetId = ui.board.id;
+    const targetName = ui.board.name;
+    const imgCount = ui.board.images?.length || 0;
+    const coCount = ui.board.callouts?.length || 0;
+    const ok = await openConfirmModal({
+      title: `删除画板「${targetName}」`,
+      description: `将永久删除该画板下的所有图片（${imgCount} 张）、批注（${coCount} 条）及导出记录，此操作不可撤销。`,
+      confirmLabel: '确认删除',
+      danger: true,
+    });
+    if (!ok) return;
+
+    // Cancel any pending save/viewport timers for the deleted board so they never race with deletion
+    clearTimeout(saveTimer);
+    clearTimeout(viewportSaveTimer);
+    ui.dirty = false;
+    closePopover();
+    closeContextMenu();
+
+    try {
+      const res = await app.callServerTool({
+        name: 'app_delete_board',
+        arguments: { boardId: targetId },
+      });
+      if (res?.isError || !res?.structuredContent?.board) {
+        throw new Error(res?.structuredContent?.error || res?.content?.[0]?.text || '删除画板失败');
+      }
+
+      // Evict cached preview images & queued fetches belonging to the deleted board
+      const prefix = `${targetId}:`;
+      for (const k of Array.from(imageCache.keys())) {
+        if (k.startsWith(prefix)) imageCache.delete(k);
+      }
+      for (let i = previewQueue.length - 1; i >= 0; i -= 1) {
+        if (previewQueue[i].boardId === targetId) {
+          imageLoading.delete(previewQueue[i].key);
+          previewQueue.splice(i, 1);
+        }
+      }
+
+      ui.selectedImageIds.clear();
+      ui.selectedCalloutId = null;
+      ui.selectedStrokeId = null;
+      ui.selectedLinkId = null;
+      ui.linkSource = null;
+      ui.undoStack = [];
+      applyBoardPayload(res.structuredContent, { preserveViewport: false, force: true });
+      showToast(`已删除画板「${targetName}」`);
+    } catch (err) {
+      showToast(`删除画板失败: ${err?.message || err}`, 3400);
     }
   });
 

@@ -14383,7 +14383,7 @@ import path2 from "node:path";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile);
@@ -14396,7 +14396,110 @@ function getHelperScriptPath() {
   if (fs.existsSync(srcFallback)) return srcFallback;
   throw new Error("image_helper.py not found");
 }
-async function runPythonHelper(dataDir, payload) {
+var WORKER_IDLE_MS = 5 * 60 * 1e3;
+var WORKER_REQ_TIMEOUT_MS = 45e3;
+var workerProc = null;
+var workerStdoutBuf = "";
+var workerIdleTimer = null;
+var workerReqSeq = 0;
+var pendingWorkerReqs = /* @__PURE__ */ new Map();
+function stopPythonWorker() {
+  clearTimeout(workerIdleTimer);
+  workerIdleTimer = null;
+  if (workerProc) {
+    const proc = workerProc;
+    workerProc = null;
+    try {
+      proc.stdin?.end();
+    } catch {
+    }
+    try {
+      proc.kill();
+    } catch {
+    }
+  }
+}
+function resetWorkerIdleTimer() {
+  clearTimeout(workerIdleTimer);
+  if (pendingWorkerReqs.size > 0) return;
+  workerIdleTimer = setTimeout(() => {
+    if (pendingWorkerReqs.size === 0) {
+      stopPythonWorker();
+    }
+  }, WORKER_IDLE_MS);
+  workerIdleTimer.unref?.();
+}
+function rejectAllPending(err) {
+  for (const [id, entry] of pendingWorkerReqs.entries()) {
+    clearTimeout(entry.timer);
+    pendingWorkerReqs.delete(id);
+    entry.reject(err);
+  }
+}
+function ensurePythonWorker() {
+  if (workerProc && !workerProc.killed && workerProc.exitCode === null) {
+    return workerProc;
+  }
+  const scriptPath = getHelperScriptPath();
+  const proc = spawn("python", ["-u", scriptPath, "--worker"], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+    windowsHide: true
+  });
+  workerProc = proc;
+  workerStdoutBuf = "";
+  let stderrTail = "";
+  proc.stdout.setEncoding("utf8");
+  proc.stdout.on("data", (chunk) => {
+    workerStdoutBuf += chunk;
+    let nl = workerStdoutBuf.indexOf("\n");
+    while (nl !== -1) {
+      const line = workerStdoutBuf.slice(0, nl).trim();
+      workerStdoutBuf = workerStdoutBuf.slice(nl + 1);
+      if (line) {
+        try {
+          const parsed = JSON.parse(line);
+          const reqId = parsed._id;
+          const entry = pendingWorkerReqs.get(reqId);
+          if (entry) {
+            clearTimeout(entry.timer);
+            pendingWorkerReqs.delete(reqId);
+            if (parsed.ok) {
+              entry.resolve(parsed);
+            } else {
+              entry.reject(new Error(parsed.error || "image_helper failed"));
+            }
+          }
+        } catch (parseErr) {
+          stderrTail = `${stderrTail}
+${parseErr.message}`.slice(-1e3);
+        }
+      }
+      nl = workerStdoutBuf.indexOf("\n");
+    }
+    resetWorkerIdleTimer();
+  });
+  proc.stderr.setEncoding("utf8");
+  proc.stderr.on("data", (chunk) => {
+    stderrTail = `${stderrTail}${chunk}`.slice(-1e3);
+  });
+  proc.on("error", (err) => {
+    if (workerProc === proc) workerProc = null;
+    rejectAllPending(err);
+  });
+  proc.on("exit", (code, signal) => {
+    if (workerProc === proc) workerProc = null;
+    clearTimeout(workerIdleTimer);
+    workerIdleTimer = null;
+    if (pendingWorkerReqs.size > 0) {
+      const detail = stderrTail.trim() ? `: ${stderrTail.trim()}` : "";
+      rejectAllPending(new Error(`image_helper worker exited (${code ?? signal})${detail}`));
+    }
+  });
+  return proc;
+}
+process.once("exit", stopPythonWorker);
+async function runPythonHelperOneShot(dataDir, payload) {
   const tmpDir = path.join(dataDir, "tmp");
   fs.mkdirSync(tmpDir, { recursive: true });
   const cmdFile = path.join(tmpDir, `cmd_${crypto.randomBytes(8).toString("hex")}.json`);
@@ -14420,6 +14523,32 @@ async function runPythonHelper(dataDir, payload) {
     }
   }
 }
+async function runPythonHelper(dataDir, payload) {
+  try {
+    const proc = ensurePythonWorker();
+    const reqId = ++workerReqSeq;
+    clearTimeout(workerIdleTimer);
+    const line = `${JSON.stringify({ ...payload, _id: reqId })}
+`;
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingWorkerReqs.delete(reqId);
+        stopPythonWorker();
+        reject(new Error("image_helper worker timed out"));
+      }, WORKER_REQ_TIMEOUT_MS);
+      pendingWorkerReqs.set(reqId, { resolve, reject, timer });
+      proc.stdin.write(line, "utf8", (err) => {
+        if (err) {
+          clearTimeout(timer);
+          pendingWorkerReqs.delete(reqId);
+          reject(err);
+        }
+      });
+    });
+  } catch (workerErr) {
+    return runPythonHelperOneShot(dataDir, payload);
+  }
+}
 function guessExtFromDataUrl(dataUrl, fallbackName = "") {
   const header = String(dataUrl || "").slice(0, 64).toLowerCase();
   if (header.includes("image/jpeg") || header.includes("image/jpg")) return ".jpg";
@@ -14428,6 +14557,28 @@ function guessExtFromDataUrl(dataUrl, fallbackName = "") {
   const ext = path.extname(fallbackName || "").toLowerCase();
   if ([".png", ".jpg", ".jpeg", ".webp"].includes(ext)) return ext;
   return ".png";
+}
+function fallbackPrepareLocal({ inputPath, originalOutBase, previewOutBase, err }) {
+  const ext = [".png", ".jpg", ".jpeg", ".webp"].includes(path.extname(inputPath).toLowerCase()) ? path.extname(inputPath).toLowerCase() : ".png";
+  const originalPath = originalOutBase + ext;
+  const previewPath = previewOutBase + ext;
+  fs.mkdirSync(path.dirname(originalPath), { recursive: true });
+  fs.mkdirSync(path.dirname(previewPath), { recursive: true });
+  fs.copyFileSync(inputPath, originalPath);
+  fs.copyFileSync(inputPath, previewPath);
+  return {
+    ok: true,
+    origWidth: 1024,
+    origHeight: 1024,
+    previewWidth: 1024,
+    previewHeight: 1024,
+    originalPath,
+    previewPath,
+    previewMime: ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".webp" ? "image/webp" : "image/png",
+    previewBytes: fs.statSync(previewPath).size,
+    fallback: true,
+    warning: String(err?.message || err || "")
+  };
 }
 async function prepareLocalImage({
   dataDir,
@@ -14445,26 +14596,30 @@ async function prepareLocalImage({
       maxPreviewSide
     });
   } catch (err) {
-    const ext = [".png", ".jpg", ".jpeg", ".webp"].includes(path.extname(inputPath).toLowerCase()) ? path.extname(inputPath).toLowerCase() : ".png";
-    const originalPath = originalOutBase + ext;
-    const previewPath = previewOutBase + ext;
-    fs.mkdirSync(path.dirname(originalPath), { recursive: true });
-    fs.mkdirSync(path.dirname(previewPath), { recursive: true });
-    fs.copyFileSync(inputPath, originalPath);
-    fs.copyFileSync(inputPath, previewPath);
-    return {
-      ok: true,
-      origWidth: 1024,
-      origHeight: 1024,
-      previewWidth: 1024,
-      previewHeight: 1024,
-      originalPath,
-      previewPath,
-      previewMime: ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".webp" ? "image/webp" : "image/png",
-      previewBytes: fs.statSync(previewPath).size,
-      fallback: true,
-      warning: String(err.message || err)
-    };
+    return fallbackPrepareLocal({ inputPath, originalOutBase, previewOutBase, err });
+  }
+}
+async function prepareLocalImagesBatch({ dataDir, items, maxPreviewSide = 1600 }) {
+  if (!items || items.length === 0) return [];
+  if (items.length === 1) {
+    return [await prepareLocalImage({ dataDir, ...items[0], maxPreviewSide })];
+  }
+  try {
+    const res = await runPythonHelper(dataDir, {
+      action: "prepare_images_batch",
+      items: items.map((it) => ({
+        inputPath: it.inputPath,
+        originalOutBase: it.originalOutBase,
+        previewOutBase: it.previewOutBase,
+        maxPreviewSide
+      }))
+    });
+    if (Array.isArray(res.results) && res.results.length === items.length) {
+      return res.results;
+    }
+    throw new Error("prepare_images_batch returned mismatched count");
+  } catch (err) {
+    return items.map((it) => fallbackPrepareLocal({ ...it, err }));
   }
 }
 async function prepareUploadedImage({
@@ -14475,22 +14630,27 @@ async function prepareUploadedImage({
   previewOutBase,
   maxPreviewSide = 1600
 }) {
+  const ext = guessExtFromDataUrl(dataUrl, filename);
+  const b64 = String(dataUrl).includes(",") ? String(dataUrl).split(",", 2)[1] : String(dataUrl);
+  const buf = Buffer.from(b64, "base64");
+  const tmpDir = path.join(dataDir, "tmp");
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const tmpInputPath = path.join(tmpDir, `up_${crypto.randomBytes(8).toString("hex")}${ext}`);
+  fs.writeFileSync(tmpInputPath, buf);
   try {
     return await runPythonHelper(dataDir, {
       action: "prepare_image",
-      inputBase64: dataUrl,
+      inputPath: tmpInputPath,
+      extHint: ext,
       originalOutBase,
       previewOutBase,
       maxPreviewSide
     });
   } catch (err) {
-    const ext = guessExtFromDataUrl(dataUrl, filename);
     const originalPath = originalOutBase + ext;
     const previewPath = previewOutBase + ext;
     fs.mkdirSync(path.dirname(originalPath), { recursive: true });
     fs.mkdirSync(path.dirname(previewPath), { recursive: true });
-    const b64 = String(dataUrl).includes(",") ? String(dataUrl).split(",", 2)[1] : String(dataUrl);
-    const buf = Buffer.from(b64, "base64");
     fs.writeFileSync(originalPath, buf);
     fs.writeFileSync(previewPath, buf);
     return {
@@ -14506,6 +14666,11 @@ async function prepareUploadedImage({
       fallback: true,
       warning: String(err.message || err)
     };
+  } finally {
+    try {
+      fs.unlinkSync(tmpInputPath);
+    } catch {
+    }
   }
 }
 async function bakeFeedbackPack({
@@ -14807,7 +14972,7 @@ var BoardStore = class {
     }
     writeJsonAtomic(this.indexPath, idx);
     try {
-      fs2.rmSync(this._boardDir(boardId), { recursive: true, force: true });
+      fs2.rmSync(this._boardDir(boardId), { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     } catch {
     }
     return this.listBoards();
@@ -14930,19 +15095,30 @@ var BoardStore = class {
   async pushLocalImages(boardId, items) {
     const board = this.getBoard(boardId);
     const bDir = this._boardDir(board.id);
-    const added = [];
+    const preparedJobs = [];
     for (const item of items) {
       const srcPath = String(item.path || "").trim();
       if (!srcPath || !fs2.existsSync(srcPath)) {
         throw new Error(`Image file not found: ${srcPath}`);
       }
       const imgId = makeId("img");
-      const prep = await prepareLocalImage({
-        dataDir: this.dataDir,
+      preparedJobs.push({
+        item,
+        srcPath,
+        imgId,
         inputPath: srcPath,
         originalOutBase: path2.join(bDir, "originals", imgId),
         previewOutBase: path2.join(bDir, "previews", imgId)
       });
+    }
+    const preps = await prepareLocalImagesBatch({
+      dataDir: this.dataDir,
+      items: preparedJobs
+    });
+    const added = [];
+    for (let i = 0; i < preparedJobs.length; i += 1) {
+      const { item, srcPath, imgId } = preparedJobs[i];
+      const prep = preps[i];
       const placement = this._computeNextPlacement(board, prep.origWidth, prep.origHeight);
       const entry = {
         id: imgId,
@@ -15262,11 +15438,12 @@ var BoardStore = class {
       if (!fs2.existsSync(origAbs)) continue;
       const imgCallouts = activeCallouts.filter((c) => c.targetImageId === img.id);
       const imgStrokes = activeStrokes.filter((s) => s.targetImageId === img.id);
-      if (imgCallouts.length === 0 && imgStrokes.length === 0 && mode !== "selected") continue;
+      if (imgCallouts.length === 0 && imgStrokes.length === 0) continue;
       bakeItems.push({
         imageId: img.id,
         label: img.label,
         originalPath: origAbs,
+        previewPath: img.previewFile ? path2.join(bDir, img.previewFile) : "",
         origWidth: img.origWidth,
         origHeight: img.origHeight,
         strokes: imgStrokes,
@@ -15288,6 +15465,7 @@ var BoardStore = class {
           imageId: im.id,
           label: im.label,
           originalPath: path2.join(bDir, im.originalFile),
+          previewPath: im.previewFile ? path2.join(bDir, im.previewFile) : "",
           x: im.x,
           y: im.y,
           width: im.width,
@@ -15302,6 +15480,7 @@ var BoardStore = class {
         imageId: im.id,
         label: im.label,
         originalPath: path2.join(bDir, im.originalFile),
+        previewPath: im.previewFile ? path2.join(bDir, im.previewFile) : "",
         x: im.x,
         y: im.y,
         width: im.width,
@@ -15319,9 +15498,12 @@ var BoardStore = class {
     const cropByCalloutId = new Map((baked.cropFiles || []).map((c) => [c.calloutId, c]));
     const groupByCalloutId = new Map((baked.groupFiles || []).map((g) => [g.calloutId, g]));
     const overviewByImgId = new Map((baked.overviewFiles || []).map((o) => [o.imageId, o]));
+    const hasAnnotations = activeCallouts.length > 0 || activeStrokes.length > 0;
     const lines = [];
     lines.push(`[ArtBoard \u53CD\u9988\u5305 | \u753B\u677F: ${board.name} (ArtBoard:${board.id}) | Pack: ${packId}]`);
-    lines.push("\u8BF7\u5148\u7528 `read_file` \u67E5\u770B\u4EE5\u4E0B\u56FE\u7247\uFF0C\u518D\u6309\u7F16\u53F7\u4FEE\u6539\uFF1B\u6539\u5B8C\u540E\u8C03\u7528 `artboard_resolve_annotations` \u6807\u8BB0\u5DF2\u89E3\u51B3\u3002");
+    lines.push(
+      hasAnnotations ? "\u8BF7\u5148\u7528 `read_file` \u67E5\u770B\u4EE5\u4E0B\u56FE\u7247\uFF0C\u518D\u6309\u7F16\u53F7\u4FEE\u6539\uFF1B\u6539\u5B8C\u540E\u8C03\u7528 `artboard_resolve_annotations` \u6807\u8BB0\u5DF2\u89E3\u51B3\u3002" : "\u8BF7\u5148\u7528 `read_file` \u67E5\u770B\u4EE5\u4E0B\u9009\u4E2D\u56FE\u7247\u3002"
+    );
     lines.push("");
     if (activeCallouts.length > 0) {
       lines.push("### \u5F85\u5904\u7406\u6279\u6CE8");
@@ -15458,6 +15640,7 @@ var BoardStore = class {
       board,
       openCount: activeCallouts.length,
       strokeCount: activeStrokes.length,
+      selectedImageCount: sortedInvolved.length,
       markedSentCount,
       filesCount: (baked.overviewFiles?.length || 0) + (baked.cropFiles?.length || 0) + (baked.groupFiles?.length || 0) + (baked.sketchFile ? 1 : 0),
       ignoredImageCount: uninvolvedImages.length
@@ -16042,6 +16225,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           markdown: pack.markdown,
           openCount: pack.openCount,
           strokeCount: pack.strokeCount,
+          selectedImageCount: pack.selectedImageCount,
           markedSentCount: pack.markedSentCount,
           filesCount: pack.filesCount,
           ignoredImageCount: pack.ignoredImageCount,
