@@ -94,11 +94,194 @@ let panState = null; // { startX, startY, stageX, stageY, button, moved, hitTarg
 let drawState = null; // { lineNode, worldPoints: [] }
 let calloutDragState = null; // { rectNode, startWorld: {x, y}, endWorld: {x, y} }
 let linkDragState = null; // { source, startWorld, startClientX, startClientY, moved, arrowNode }
+let marqueeState = null; // { mode: 'replace'|'add'|'sub', startWorld, endWorld, startClientX, startClientY, baseSelection, moved, rectNode, badgeGroup, previewGroup }
+let multiDragState = null; // { leadId, startX, startY, peers: [{ im, node, startX, startY }] }
+let suppressNextStageClick = false;
 let saveTimer = null;
 let viewportSaveTimer = null;
 let pollTimer = null;
 let toastTimer = null;
 let renderCanvasRaf = 0;
+
+function setSelectedImages(nextIds) {
+  ui.selectedImageIds = nextIds instanceof Set ? new Set(nextIds) : new Set(nextIds || []);
+  ui.sendScope = ui.selectedImageIds.size > 0 ? 'selected' : 'open';
+}
+
+function findImagesIntersectingRect(rect) {
+  if (!ui.board) return [];
+  const x1 = rect.x;
+  const y1 = rect.y;
+  const x2 = rect.x + rect.w;
+  const y2 = rect.y + rect.h;
+  return ui.board.images.filter(
+    (im) => x2 >= im.x && x1 <= im.x + im.width && y2 >= im.y && y1 <= im.y + im.height,
+  );
+}
+
+function getSelectedDraftStats() {
+  if (!ui.board || ui.selectedImageIds.size === 0) {
+    return { callouts: 0, strokes: 0, total: 0 };
+  }
+  const selSet = ui.selectedImageIds;
+  let callouts = 0;
+  for (const c of ui.board.callouts) {
+    if (normalizeStatus(c.status) !== 'draft') continue;
+    if (c.targetImageId && selSet.has(c.targetImageId)) {
+      callouts += 1;
+    } else if (!c.targetImageId) {
+      const cov = findOverlappingImages({
+        x: Number(c.x) || 0,
+        y: Number(c.y) || 0,
+        w: Math.max(1, Number(c.w) || 0),
+        h: Math.max(1, Number(c.h) || 0),
+      });
+      const groupIds =
+        cov.length >= 2
+          ? cov.map((im) => im.id)
+          : Array.isArray(c.groupImageIds) && c.groupImageIds.length >= 2
+            ? c.groupImageIds
+            : [];
+      if (groupIds.some((id) => selSet.has(id))) {
+        callouts += 1;
+      }
+    }
+  }
+  let strokes = 0;
+  for (const s of ui.board.strokes) {
+    if (normalizeStatus(s.status) !== 'draft') continue;
+    if (s.targetImageId && selSet.has(s.targetImageId)) {
+      strokes += 1;
+    }
+  }
+  return { callouts, strokes, total: callouts + strokes };
+}
+
+function getMarqueeTheme(mode) {
+  if (mode === 'add') {
+    return { stroke: '#34c759', fill: 'rgba(52,199,89,0.14)', badge: '+' };
+  }
+  if (mode === 'sub') {
+    return { stroke: '#ff3b30', fill: 'rgba(255,59,48,0.14)', badge: '−' };
+  }
+  return { stroke: '#38bdf8', fill: 'rgba(56,189,248,0.14)', badge: '' };
+}
+
+function computeMarqueeResult(mode, baseSelection, hitImages) {
+  const hitIds = new Set(hitImages.map((im) => im.id));
+  if (mode === 'add') {
+    const next = new Set(baseSelection);
+    for (const id of hitIds) next.add(id);
+    return next;
+  }
+  if (mode === 'sub') {
+    const next = new Set(baseSelection);
+    for (const id of hitIds) next.delete(id);
+    return next;
+  }
+  return hitIds;
+}
+
+function cancelMarquee() {
+  if (!marqueeState) return;
+  marqueeState = null;
+  activeLayer?.destroyChildren();
+  activeLayer?.batchDraw();
+  updateCursor();
+}
+
+function updateMarqueeVisual(state) {
+  const s = state.startWorld;
+  const end = state.endWorld;
+  const x = Math.min(s.x, end.x);
+  const y = Math.min(s.y, end.y);
+  const w = Math.abs(end.x - s.x);
+  const h = Math.abs(end.y - s.y);
+  const invScale = 1 / Math.max(0.3, stage?.scaleX() || 1);
+  const theme = getMarqueeTheme(state.mode);
+
+  if (!state.previewGroup) {
+    state.previewGroup = new Konva.Group({ listening: false });
+    activeLayer.add(state.previewGroup);
+  }
+  if (!state.rectNode) {
+    state.rectNode = new Konva.Rect({
+      stroke: theme.stroke,
+      fill: theme.fill,
+      strokeWidth: 1.8 * invScale,
+      dash: [6 * invScale, 4 * invScale],
+      cornerRadius: 2 * invScale,
+      listening: false,
+    });
+    activeLayer.add(state.rectNode);
+  }
+  state.rectNode.position({ x, y });
+  state.rectNode.size({ width: Math.max(1, w), height: Math.max(1, h) });
+
+  if (theme.badge) {
+    if (!state.badgeGroup) {
+      const bg = new Konva.Rect({
+        width: 18 * invScale,
+        height: 18 * invScale,
+        fill: theme.stroke,
+        cornerRadius: 4 * invScale,
+        listening: false,
+      });
+      const txt = new Konva.Text({
+        width: 18 * invScale,
+        height: 18 * invScale,
+        text: theme.badge,
+        fontSize: 13 * invScale,
+        fontStyle: 'bold',
+        fill: '#ffffff',
+        align: 'center',
+        verticalAlign: 'middle',
+        listening: false,
+      });
+      state.badgeGroup = new Konva.Group({ listening: false });
+      state.badgeGroup.add(bg, txt);
+      activeLayer.add(state.badgeGroup);
+    }
+    state.badgeGroup.position({ x: x + 4 * invScale, y: y + 4 * invScale });
+  }
+
+  // Real-time highlight preview on activeLayer (zero full canvas rebuild)
+  state.previewGroup.destroyChildren();
+  const hitImages = findImagesIntersectingRect({ x, y, w, h });
+  for (const im of hitImages) {
+    const wasSelected = state.baseSelection.has(im.id);
+    let hlStroke = null;
+    let hlFill = null;
+    let hlDash = undefined;
+    if (state.mode === 'replace') {
+      hlStroke = '#38bdf8';
+      hlFill = 'rgba(56,189,248,0.14)';
+    } else if (state.mode === 'add' && !wasSelected) {
+      hlStroke = '#34c759';
+      hlFill = 'rgba(52,199,89,0.16)';
+    } else if (state.mode === 'sub' && wasSelected) {
+      hlStroke = '#ff3b30';
+      hlFill = 'rgba(255,59,48,0.18)';
+      hlDash = [8 * invScale, 5 * invScale];
+    }
+    if (hlStroke) {
+      state.previewGroup.add(
+        new Konva.Rect({
+          x: im.x,
+          y: im.y,
+          width: im.width,
+          height: im.height,
+          stroke: hlStroke,
+          fill: hlFill,
+          strokeWidth: 3 * invScale,
+          dash: hlDash,
+          listening: false,
+        }),
+      );
+    }
+  }
+  activeLayer.batchDraw();
+}
 
 function scheduleRenderCanvas() {
   if (renderCanvasRaf) return;
@@ -1294,11 +1477,16 @@ function renderCanvas() {
         ui.selectedStrokeId = null;
         ui.selectedLinkId = null;
         if (e.evt.shiftKey) {
-          if (ui.selectedImageIds.has(im.id)) ui.selectedImageIds.delete(im.id);
-          else ui.selectedImageIds.add(im.id);
+          const next = new Set(ui.selectedImageIds);
+          if (next.has(im.id)) next.delete(im.id);
+          else next.add(im.id);
+          setSelectedImages(next);
+        } else if (e.evt.ctrlKey || e.evt.metaKey) {
+          const next = new Set(ui.selectedImageIds);
+          next.delete(im.id);
+          setSelectedImages(next);
         } else {
-          ui.selectedImageIds.clear();
-          ui.selectedImageIds.add(im.id);
+          setSelectedImages([im.id]);
         }
         renderCanvas();
         renderDrawer();
@@ -1315,11 +1503,31 @@ function renderCanvas() {
     group.on('dragstart', () => {
       pushUndoSnapshot();
       closePopover();
+      if (ui.selectedImageIds.has(im.id) && ui.selectedImageIds.size > 1) {
+        const peers = [];
+        for (const other of board.images) {
+          if (other.id === im.id || !ui.selectedImageIds.has(other.id)) continue;
+          const peerNode = imagesGroup.findOne(`#img_${other.id}`);
+          peers.push({ im: other, node: peerNode, startX: other.x, startY: other.y });
+        }
+        multiDragState = { leadId: im.id, startX: im.x, startY: im.y, peers };
+      } else {
+        multiDragState = null;
+      }
     });
 
     group.on('dragmove', () => {
       im.x = group.x();
       im.y = group.y();
+      if (multiDragState && multiDragState.leadId === im.id) {
+        const dx = im.x - multiDragState.startX;
+        const dy = im.y - multiDragState.startY;
+        for (const peer of multiDragState.peers) {
+          peer.im.x = peer.startX + dx;
+          peer.im.y = peer.startY + dy;
+          peer.node?.position({ x: peer.im.x, y: peer.im.y });
+        }
+      }
       renderLinks();
     });
 
@@ -1327,6 +1535,16 @@ function renderCanvas() {
       im.x = Math.round(group.x());
       im.y = Math.round(group.y());
       group.position({ x: im.x, y: im.y });
+      if (multiDragState && multiDragState.leadId === im.id) {
+        const dx = im.x - multiDragState.startX;
+        const dy = im.y - multiDragState.startY;
+        for (const peer of multiDragState.peers) {
+          peer.im.x = Math.round(peer.startX + dx);
+          peer.im.y = Math.round(peer.startY + dy);
+          peer.node?.position({ x: peer.im.x, y: peer.im.y });
+        }
+        multiDragState = null;
+      }
       renderLinks();
       contentLayer.batchDraw();
       scheduleSave();
@@ -1418,6 +1636,7 @@ function renderCanvas() {
 }
 
 function setTool(tool) {
+  cancelMarquee();
   savePopoverText();
   ui.tool = tool;
   if (tool !== 'link') {
@@ -1656,14 +1875,8 @@ function renderBoardSelector() {
 }
 
 function getEffectiveSendMode() {
-  const selCount = ui.selectedImageIds.size;
-  if (selCount === 0) return 'open';
-  if (ui.sendScope === 'selected') return 'selected';
-  const draftCount = ui.board
-    ? ui.board.callouts.filter((c) => normalizeStatus(c.status) === 'draft').length +
-      ui.board.strokes.filter((s) => normalizeStatus(s.status) === 'draft').length
-    : 0;
-  return draftCount === 0 ? 'selected' : 'open';
+  if (ui.selectedImageIds.size === 0) return 'open';
+  return ui.sendScope === 'open' ? 'open' : 'selected';
 }
 
 function renderDrawer() {
@@ -1679,19 +1892,21 @@ function renderDrawer() {
   const selCount = ui.selectedImageIds.size;
   const totalDrafts = draftCal + draftStr;
   const effMode = getEffectiveSendMode();
+  const selStats = getSelectedDraftStats();
   if (scopeBtnEl) {
     if (selCount > 0) {
+      const selSummary = selStats.total > 0 ? `${selCount}图·${selStats.total}标` : `${selCount}图`;
       scopeBtnEl.disabled = totalDrafts === 0;
-      scopeBtnEl.textContent = effMode === 'selected' ? `仅发选中 (${selCount})` : '发本轮新增';
+      scopeBtnEl.textContent = effMode === 'selected' ? `仅发选中 (${selSummary})` : '发全板新增';
       scopeBtnEl.title =
         totalDrafts === 0
-          ? '当前无待发批注，将直接发送选中图片引用'
-          : '切换发送本轮新增批注或仅发送选中图';
+          ? '当前无待发标注，将直接发送选中图片引用'
+          : '点击可在「仅发选中图及其标注」与「发全画板新增标注」之间切换';
     } else {
       ui.sendScope = 'open';
       scopeBtnEl.disabled = true;
       scopeBtnEl.textContent = '发本轮新增';
-      scopeBtnEl.title = '切换发送本轮新增批注或仅发送选中图';
+      scopeBtnEl.title = '选中图片后自动切为仅发选中，点此可切回发全画板新增';
     }
   }
   if (resolvedBtnEl) {
@@ -1861,9 +2076,15 @@ async function handleExportAndSend(action) {
 
     const isRefOnly = pack.openCount === 0 && (pack.strokeCount || 0) === 0;
     const imgCount = pack.selectedImageCount || ui.selectedImageIds.size;
+    const annParts = [];
+    if (pack.openCount > 0) annParts.push(`${pack.openCount} 批注`);
+    if ((pack.strokeCount || 0) > 0) annParts.push(`${pack.strokeCount} 笔划`);
+    const annSummary = annParts.join('、') || `${pack.openCount} 批注`;
     const pillLabel = isRefOnly
       ? `ArtBoard · ${pack.boardName} (${imgCount} 图)`
-      : `ArtBoard · ${pack.boardName} (${pack.openCount} 批注)`;
+      : mode === 'selected' && imgCount > 0
+        ? `ArtBoard · ${pack.boardName} (${imgCount}图·${annSummary})`
+        : `ArtBoard · ${pack.boardName} (${annSummary})`;
 
     if (action === 'attach') {
       await app.updateModelContext({
@@ -1878,7 +2099,7 @@ async function handleExportAndSend(action) {
       showToast(
         isRefOnly
           ? `已将 ${imgCount} 张图片引用附到下一条消息`
-          : `已附到下一条消息（${pack.openCount} 批注，本轮已标灰防重发）`,
+          : `已附到下一条消息（${imgCount} 图 · ${annSummary}，已标灰防重发）`,
       );
     } else if (action === 'send') {
       await app.sendMessage({
@@ -1888,7 +2109,7 @@ async function handleExportAndSend(action) {
       showToast(
         isRefOnly
           ? `已发送 ${imgCount} 张图片引用给 AI`
-          : `已发送给 AI（${pack.openCount} 批注，AI 解决后将自动隐藏）`,
+          : `已发送给 AI（${imgCount} 图 · ${annSummary}，AI 解决后将自动隐藏）`,
       );
     } else {
       const promptText = `请调用 artboard_get_feedback 读取画板「${pack.boardName}」(ArtBoard:${pack.boardId}) 的最新反馈包 ${pack.packId} 并按编号修改。`;
@@ -1920,7 +2141,12 @@ function updateSendButtons() {
     : 0;
   const selCount = ui.selectedImageIds.size;
   const isSelMode = getEffectiveSendMode() === 'selected';
-  const badge = isSelMode ? `选${selCount}图` : String(draftCount);
+  const selStats = isSelMode ? getSelectedDraftStats() : { total: 0 };
+  const badge = isSelMode
+    ? selStats.total > 0
+      ? `选${selCount}图·${selStats.total}标`
+      : `选${selCount}图`
+    : String(draftCount);
   const nothingToSend = !isSelMode && draftCount === 0;
 
   sendAttachBtnEl.textContent = `附到消息 (${badge})`;
@@ -1953,7 +2179,7 @@ function buildDom() {
       </div>
       <div class="ab-sep"></div>
       <div class="ab-group">
-        <button class="ab-btn active" data-tool="select" title="选择/移动 (V) · 右键/中键/空格拖画布">选择</button>
+        <button class="ab-btn active" data-tool="select" title="选择/框选/移动 (V) · 拖空白框选 · Shift+拖加选 · Ctrl+拖减选 · 右键/中键/空格拖画布">选择</button>
         <button class="ab-btn" data-tool="brush" title="画笔涂鸦 (B)">画笔</button>
         <button class="ab-btn" data-tool="callout" title="框选编号批注 (R)">框选</button>
         <button class="ab-btn" data-tool="link" title="连线批注到参考图 (L)">连线</button>
@@ -2362,7 +2588,38 @@ function initStage() {
     e.preventDefault();
   });
 
-  // Pointer down: handle right-click pan, middle-click pan, Space+left pan, brush, callout
+  // Capture-phase intercept in Select mode for Shift+drag (+add) / Ctrl+drag (-sub) marquee & click,
+  // preventing Konva from starting an unintended image drag when marquee starts on top of an image.
+  container.addEventListener(
+    'mousedown',
+    (e) => {
+      if (e.target.closest('.ab-popover, .ab-ctx-menu')) return;
+      if (e.button !== 0 || ui.spaceDown || ui.tool !== 'select' || !ui.board) return;
+      if (!e.shiftKey && !e.ctrlKey && !e.metaKey) return;
+
+      e.stopPropagation();
+      e.preventDefault();
+      closeContextMenu();
+      savePopoverText();
+
+      const wp = getWorldPointFromClient(e.clientX, e.clientY);
+      marqueeState = {
+        mode: e.shiftKey ? 'add' : 'sub',
+        startWorld: wp,
+        endWorld: wp,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        baseSelection: new Set(ui.selectedImageIds),
+        moved: false,
+        rectNode: null,
+        badgeGroup: null,
+        previewGroup: null,
+      };
+    },
+    true,
+  );
+
+  // Pointer down: handle right-click pan, middle-click pan, Space+left pan, marquee, brush, callout
   container.addEventListener('mousedown', (e) => {
     if (e.target.closest('.ab-popover, .ab-ctx-menu')) return;
     closeContextMenu();
@@ -2413,6 +2670,28 @@ function initStage() {
     }
 
     if (e.button !== 0 || !ui.board) return;
+
+    if (ui.tool === 'select' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+      const rect = stage.container().getBoundingClientRect();
+      const hitNode = stage.getIntersection({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+      if (!hitNode) {
+        savePopoverText();
+        const wp = getWorldPointFromClient(e.clientX, e.clientY);
+        marqueeState = {
+          mode: 'replace',
+          startWorld: wp,
+          endWorld: wp,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          baseSelection: new Set(ui.selectedImageIds),
+          moved: false,
+          rectNode: null,
+          badgeGroup: null,
+          previewGroup: null,
+        };
+      }
+      return;
+    }
 
     if (ui.tool === 'brush') {
       savePopoverText();
@@ -2515,6 +2794,21 @@ function initStage() {
       return;
     }
 
+    if (marqueeState) {
+      const wp = getWorldPointFromClient(e.clientX, e.clientY);
+      marqueeState.endWorld = wp;
+      if (
+        !marqueeState.moved &&
+        Math.hypot(e.clientX - marqueeState.startClientX, e.clientY - marqueeState.startClientY) > 4
+      ) {
+        marqueeState.moved = true;
+      }
+      if (marqueeState.moved) {
+        updateMarqueeVisual(marqueeState);
+      }
+      return;
+    }
+
     if (drawState) {
       const wp = getWorldPointFromClient(e.clientX, e.clientY);
       const pts = drawState.worldPoints;
@@ -2567,6 +2861,53 @@ function initStage() {
         openContextMenu(e.clientX, e.clientY, hitTarget);
       } else if (didMove) {
         scheduleViewportSave();
+      }
+      return;
+    }
+
+    if (marqueeState && ui.board) {
+      const state = marqueeState;
+      marqueeState = null;
+      activeLayer.destroyChildren();
+      activeLayer.batchDraw();
+
+      if (state.moved) {
+        const x = Math.min(state.startWorld.x, state.endWorld.x);
+        const y = Math.min(state.startWorld.y, state.endWorld.y);
+        const w = Math.abs(state.endWorld.x - state.startWorld.x);
+        const h = Math.abs(state.endWorld.y - state.startWorld.y);
+        const hitImages = findImagesIntersectingRect({ x, y, w, h });
+        const nextSelection = computeMarqueeResult(state.mode, state.baseSelection, hitImages);
+        ui.selectedCalloutId = null;
+        ui.selectedStrokeId = null;
+        ui.selectedLinkId = null;
+        setSelectedImages(nextSelection);
+        if (state.mode === 'replace') {
+          suppressNextStageClick = true;
+          setTimeout(() => {
+            suppressNextStageClick = false;
+          }, 0);
+        }
+        renderCanvas();
+        renderDrawer();
+      } else if (state.mode === 'add' || state.mode === 'sub') {
+        // Shift+click toggles image selection; Ctrl+click removes image from selection
+        const hitImg = findImageAtWorld(state.startWorld.x, state.startWorld.y);
+        if (hitImg) {
+          const next = new Set(state.baseSelection);
+          if (state.mode === 'add') {
+            if (next.has(hitImg.id)) next.delete(hitImg.id);
+            else next.add(hitImg.id);
+          } else {
+            next.delete(hitImg.id);
+          }
+          ui.selectedCalloutId = null;
+          ui.selectedStrokeId = null;
+          ui.selectedLinkId = null;
+          setSelectedImages(next);
+          renderCanvas();
+          renderDrawer();
+        }
       }
       return;
     }
@@ -2748,10 +3089,14 @@ function initStage() {
 
   // Click empty stage clears selection
   stage.on('click tap', (e) => {
+    if (suppressNextStageClick) {
+      suppressNextStageClick = false;
+      return;
+    }
     if (e.target === stage && e.evt.button === 0) {
       savePopoverText();
       closeContextMenu();
-      ui.selectedImageIds.clear();
+      setSelectedImages([]);
       ui.selectedCalloutId = null;
       ui.selectedStrokeId = null;
       ui.selectedLinkId = null;
@@ -2828,6 +3173,16 @@ function initStage() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       performUndo();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      if (ui.board && ui.board.images.length > 0) {
+        e.preventDefault();
+        ui.selectedCalloutId = null;
+        ui.selectedStrokeId = null;
+        ui.selectedLinkId = null;
+        setSelectedImages(ui.board.images.map((im) => im.id));
+        renderCanvas();
+        renderDrawer();
+      }
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
       const selText = window.getSelection?.()?.toString();
       if (!selText && ui.selectedImageIds.size > 0) {
@@ -2846,6 +3201,7 @@ function initStage() {
     } else if (e.key.toLowerCase() === 'f') {
       fitAllInView();
     } else if (e.key === 'Escape') {
+      cancelMarquee();
       ui.linkSource = null;
       savePopoverText();
       closeContextMenu();
@@ -2926,6 +3282,8 @@ function startPolling() {
       !ui.board ||
       ui.dirty ||
       panState ||
+      marqueeState ||
+      multiDragState ||
       drawState ||
       calloutDragState ||
       ui.editingCalloutId

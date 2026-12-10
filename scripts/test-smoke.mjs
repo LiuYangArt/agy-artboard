@@ -371,6 +371,55 @@ ref.save(r"${refImgPath}")`,
   assert.ok(selRefExp.structuredContent.markdown.includes('干净原图'), 'must include clean original path refs');
   assert.ok(fastElapsedMs < 2000, `clean selected export should be near-instant, got ${fastElapsedMs}ms`);
 
+  // 11c. Selected batch export with annotations: only selected image's annotations export & turn sent
+  const [imgAId, imgBId] = selIds;
+  await client.callTool({
+    name: 'app_save_board',
+    arguments: {
+      boardId: board.id,
+      nextAnnotationNum: 3,
+      callouts: [
+        {
+          id: 'cal_batch_a',
+          num: 1,
+          targetImageId: imgAId,
+          x: 0.1,
+          y: 0.1,
+          w: 0.3,
+          h: 0.3,
+          color: '#ff3b30',
+          text: '只发图A的标注',
+          status: 'draft',
+          createdAt: Date.now(),
+        },
+        {
+          id: 'cal_batch_b',
+          num: 2,
+          targetImageId: imgBId,
+          x: 0.2,
+          y: 0.2,
+          w: 0.3,
+          h: 0.3,
+          color: '#00d4ff',
+          text: '图B留待下一批',
+          status: 'draft',
+          createdAt: Date.now(),
+        },
+      ],
+    },
+  });
+  const batchExp = await client.callTool({
+    name: 'app_export_feedback',
+    arguments: { boardId: board.id, mode: 'selected', selectedImageIds: [imgAId] },
+  });
+  assert.equal(batchExp.structuredContent.openCount, 1, 'only selected image callout should export');
+  assert.ok(batchExp.structuredContent.markdown.includes('只发图A的标注'));
+  assert.ok(!batchExp.structuredContent.markdown.includes('图B留待下一批'));
+  const calA = batchExp.structuredContent.board.callouts.find((c) => c.id === 'cal_batch_a');
+  const calB = batchExp.structuredContent.board.callouts.find((c) => c.id === 'cal_batch_b');
+  assert.equal(calA.status, 'sent', 'selected image callout must become sent');
+  assert.equal(calB.status, 'draft', 'unselected image callout must remain draft');
+
   const clrAll = await client.callTool({
     name: 'app_clear_board',
     arguments: { boardId: board.id, scope: 'all' },
